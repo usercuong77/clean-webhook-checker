@@ -1,4 +1,10 @@
+import html
+import os
+
+import httpx
 from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
 from fastapi.responses import JSONResponse
 
 from app_modules.api.controller import (
@@ -29,6 +35,51 @@ from app_modules.telegram.telegram_relay import relay_status, relay_telegram_web
 
 app = FastAPI(title="Clean Webhook Checker", version="step16-clean-webhook-checker-local")
 
+_default_origins = [
+    "https://lamquoccuong.com",
+    "https://www.lamquoccuong.com",
+    "https://edit.lamquoccuong.com",
+    "https://mxh.lamquoccuong.com",
+    "https://nuoitoi.lamquoccuong.com",
+    "http://localhost:3000",
+]
+_allowed_origins = list(dict.fromkeys(
+    _default_origins
+    + [
+        origin.strip()
+        for origin in os.getenv("CORS_ALLOWED_ORIGINS", "").split(",")
+        if origin.strip()
+    ]
+))
+_allowed_headers = [
+    header.strip()
+    for header in os.getenv(
+        "CORS_ALLOW_HEADERS",
+        "Content-Type,Authorization,X-API-Key",
+    ).split(",")
+    if header.strip()
+]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_allowed_origins,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=_allowed_headers,
+)
+
+
+class LeadMessageRequest(BaseModel):
+    source: str = Field(default="lamquoccuong.com", max_length=120)
+    formId: str = Field(default="", max_length=120)
+    name: str = Field(default="Người gửi ẩn danh", max_length=120)
+    phone: str = Field(default="", max_length=200)
+    email: str = Field(default="", max_length=200)
+    service: str = Field(default="", max_length=200)
+    urgency: str = Field(default="", max_length=200)
+    budget: str = Field(default="", max_length=200)
+    callbackTime: str = Field(default="", max_length=200)
+    note: str = Field(default="", max_length=2500)
+    message: str = Field(default="", max_length=2500)
+
 
 @app.on_event("startup")
 def startup_register_render_service() -> None:
@@ -55,6 +106,7 @@ def root() -> dict:
             "architecture": "clean_combined_render_service",
             "features": [
                 "/webhook/telegram",
+                "/webhook/lead",
                 "/check",
                 "/checktick",
                 "/latest-post",
@@ -165,3 +217,53 @@ async def webhook_telegram(request: Request, background_tasks: BackgroundTasks) 
     content_type = request.headers.get("content-type", "application/json")
     background_tasks.add_task(relay_telegram_webhook, body or b"{}", content_type)
     return JSONResponse({"ok": True, "queued": True}, status_code=200)
+
+
+@app.post("/webhook/lead")
+async def webhook_lead(lead: LeadMessageRequest) -> dict:
+    config = get_config()
+    if not config.lead_telegram_bot_token or not config.lead_telegram_chat_id:
+        raise HTTPException(status_code=503, detail="lead_telegram_not_configured")
+
+    name = lead.name.strip() or "Người gửi ẩn danh"
+    note = lead.note.strip() or lead.message.strip()
+    service = lead.service.strip()
+    if not note and not service:
+        raise HTTPException(status_code=422, detail="message_or_service_required")
+
+    lines = [
+        "TIN NHAN MOI",
+        f"Ho ten: {html.escape(name)}",
+        f"Lien he: {html.escape(lead.phone.strip() or lead.email.strip() or 'Khong cung cap')}",
+    ]
+    for label, value in (
+        ("Dich vu", service),
+        ("Do uu tien", lead.urgency.strip()),
+        ("Ngan sach", lead.budget.strip()),
+        ("Gio lien he", lead.callbackTime.strip()),
+    ):
+        if value:
+            lines.append(f"{label}: {html.escape(value)}")
+    if note:
+        lines.append(f"Loi nhan: {html.escape(note)}")
+    lines.append(f"Nguon: {html.escape(lead.source.strip())}")
+    text = "\n".join(lines)
+    url = f"https://api.telegram.org/bot{config.lead_telegram_bot_token}/sendMessage"
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            response = await client.post(
+                url,
+                json={
+                    "chat_id": config.lead_telegram_chat_id,
+                    "text": text,
+                    "parse_mode": "HTML",
+                },
+            )
+            response.raise_for_status()
+            result = response.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        raise HTTPException(status_code=502, detail="telegram_delivery_failed") from exc
+
+    if not result.get("ok"):
+        raise HTTPException(status_code=502, detail="telegram_delivery_failed")
+    return {"ok": True, "delivered": True}

@@ -12,6 +12,8 @@ class ServiceConfig:
     telegram_relay_target_url: str
     telegram_relay_timeout_seconds: float
     webhook_shared_secret: str
+    lead_telegram_bot_token: str
+    lead_telegram_chat_id: str
     smm_api_base_url: str
     smm_api_key: str
     smm_api_timeout_seconds: float
@@ -52,6 +54,8 @@ def get_config() -> ServiceConfig:
         telegram_relay_target_url=os.getenv("TELEGRAM_RELAY_TARGET_URL", "").strip(),
         telegram_relay_timeout_seconds=float(os.getenv("TELEGRAM_RELAY_TIMEOUT_SEC", "25")),
         webhook_shared_secret=os.getenv("WEBHOOK_SHARED_SECRET", "").strip(),
+        lead_telegram_bot_token=os.getenv("LEAD_TELEGRAM_BOT_TOKEN", "").strip(),
+        lead_telegram_chat_id=os.getenv("LEAD_TELEGRAM_CHAT_ID", "").strip(),
         smm_api_base_url=_first_env(("SMM_API_BASE_URL", "SMM_API_DOMAIN", "VIPLIKE_SMM_API_BASE_URL")),
         smm_api_key=_first_env(("SMM_API_KEY", "VIPLIKE_SMM_API_KEY")),
         smm_api_timeout_seconds=float(os.getenv("SMM_API_TIMEOUT_SEC", os.getenv("SMM_API_TIMEOUT", "6"))),

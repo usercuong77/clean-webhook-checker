@@ -18,6 +18,16 @@ Required relay env:
 - `WEBHOOK_SHARED_SECRET`: shared secret that this service appends when relaying to Apps Script.
 - `TELEGRAM_RELAY_TIMEOUT_SEC`: optional, defaults to `25`.
 
+## Website lead messages
+
+`POST /webhook/lead` sends a website message to Telegram. Configure these Render
+environment variables before enabling the form:
+
+- `LEAD_TELEGRAM_BOT_TOKEN`: bot token used for outgoing notifications.
+- `LEAD_TELEGRAM_CHAT_ID`: Telegram chat ID that receives the messages.
+- `CORS_ALLOWED_ORIGINS`: comma-separated allowed origins; include the live site
+  and `http://localhost:3000` while testing locally.
+
 Request:
 
 ```json
