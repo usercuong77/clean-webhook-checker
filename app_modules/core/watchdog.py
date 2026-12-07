@@ -54,6 +54,7 @@ def schedule_watchdog() -> bool:
         thread = threading.Thread(target=_watchdog_loop, name="independent-watchdog", daemon=True)
         _WATCHDOG_THREAD = thread
         thread.start()
+        _log_watchdog(f"started interval_sec={int(_interval_seconds())}")
         return True
 
 
@@ -72,8 +73,8 @@ def _watchdog_loop() -> None:
     while not _WATCHDOG_STOP_EVENT.is_set():
         try:
             run_watchdog_once()
-        except Exception:
-            pass
+        except Exception as exc:
+            _log_watchdog(f"loop_error={type(exc).__name__}")
         if _WATCHDOG_STOP_EVENT.wait(_interval_seconds()):
             break
 
@@ -83,6 +84,7 @@ def run_watchdog_once(*, now_monotonic: float | None = None) -> dict[str, Any]:
     now = time.monotonic() if now_monotonic is None else float(now_monotonic)
     cron_report = _check_worker_cron(now)
     cookie_report = _check_cookie_health(now)
+    _log_watchdog(f"{_format_cron_summary(cron_report)} | {_format_cookie_summary(cookie_report)}")
     return {
         "ok": True,
         "cron": cron_report,
@@ -97,6 +99,7 @@ def _check_worker_cron(now: float) -> dict[str, Any]:
         return {"checked": False, "reason": "missing_watchdog_url_or_secret"}
 
     reachable = False
+    http_status: int | None = None
     payload: dict[str, Any] = {}
     error_reason = ""
     try:
@@ -109,6 +112,7 @@ def _check_worker_cron(now: float) -> dict[str, Any]:
             },
             timeout=(3, _request_timeout()),
         )
+        http_status = int(resp.status_code)
         if 200 <= resp.status_code < 300:
             data = resp.json()
             if isinstance(data, dict):
@@ -135,8 +139,8 @@ def _check_worker_cron(now: float) -> dict[str, Any]:
                 f"Worker khong phan hoi ({streak} lan lien tiep, ly do: {error_reason}).",
                 kind="cron_stale",
             )
-            return {"checked": True, "reachable": False, "alerted": sent, "reason": error_reason}
-        return {"checked": True, "reachable": False, "alerted": False, "reason": error_reason}
+            return {"checked": True, "reachable": False, "statusCode": http_status, "alerted": sent, "reason": error_reason}
+        return {"checked": True, "reachable": False, "statusCode": http_status, "alerted": False, "reason": error_reason}
 
     cron_enabled = _extract_cron_enabled(payload)
     age_sec = _extract_last_run_age_sec(payload)
@@ -146,7 +150,7 @@ def _check_worker_cron(now: float) -> dict[str, Any]:
         with _WATCHDOG_LOCK:
             _STATE["unreachable_streak"] = 0
             _STATE["missing_lastrun_streak"] = 0
-        return {"checked": True, "reachable": True, "cronEnabled": False, "alerted": False}
+        return {"checked": True, "reachable": True, "statusCode": http_status, "cronEnabled": False, "alerted": False}
 
     if age_sec is None:
         with _WATCHDOG_LOCK:
@@ -165,8 +169,8 @@ def _check_worker_cron(now: float) -> dict[str, Any]:
                 f"Worker thieu du lieu uidLastRun ({missing_streak} lan lien tiep).",
                 kind="cron_stale",
             )
-            return {"checked": True, "reachable": True, "missingLastRunStreak": missing_streak, "alerted": sent}
-        return {"checked": True, "reachable": True, "missingLastRunStreak": missing_streak, "alerted": False}
+            return {"checked": True, "reachable": True, "statusCode": http_status, "missingLastRunStreak": missing_streak, "alerted": sent}
+        return {"checked": True, "reachable": True, "statusCode": http_status, "missingLastRunStreak": missing_streak, "alerted": False}
 
     if age_sec > threshold:
         with _WATCHDOG_LOCK:
@@ -181,8 +185,8 @@ def _check_worker_cron(now: float) -> dict[str, Any]:
                 f"Cloudflare UID cron im lang {int(age_sec)}s (> {int(threshold)}s).",
                 kind="cron_stale",
             )
-            return {"checked": True, "reachable": True, "staleSec": age_sec, "alerted": sent}
-        return {"checked": True, "reachable": True, "staleSec": age_sec, "alerted": False}
+            return {"checked": True, "reachable": True, "statusCode": http_status, "staleSec": age_sec, "alerted": sent}
+        return {"checked": True, "reachable": True, "statusCode": http_status, "staleSec": age_sec, "alerted": False}
 
     # Recovered if previously alerting and cron ran recently (< 180s).
     with _WATCHDOG_LOCK:
@@ -198,8 +202,8 @@ def _check_worker_cron(now: float) -> dict[str, Any]:
             f"RECOVERED: Cloudflare Worker & UID cron da hoat dong lai (age={int(age_sec)}s).",
             kind="cron_unreachable_recovered",
         )
-        return {"checked": True, "reachable": True, "recovered": sent, "ageSec": age_sec}
-    return {"checked": True, "reachable": True, "alerted": False, "ageSec": age_sec}
+        return {"checked": True, "reachable": True, "statusCode": http_status, "recovered": sent, "ageSec": age_sec}
+    return {"checked": True, "reachable": True, "statusCode": http_status, "alerted": False, "ageSec": age_sec}
 
 
 def _check_cookie_health(now: float) -> dict[str, Any]:
@@ -235,25 +239,31 @@ def _send_admin_telegram(text: str, *, kind: str = "other") -> bool:
     config = get_config()
     token = config.lead_telegram_bot_token or os.getenv("LEAD_TELEGRAM_BOT_TOKEN", "").strip()
     chat_id = config.lead_telegram_chat_id or os.getenv("LEAD_TELEGRAM_CHAT_ID", "").strip()
-    clean_text = re.sub(r"[\x00-\x1f\x7f]+", " ", str(text or "")).strip()[:500]
+    clean_text = re.sub(r"[\x00-\x1f\x7f]+", " ", str(text or "")).strip()
+    safe_kind = kind if kind in {"cron_stale", "cron_unreachable_recovered", "cookie_low", "other"} else "other"
     if token and chat_id:
-        prefix = "[WATCHDOG RECOVERED]" if kind == "cron_unreachable_recovered" else "[WATCHDOG]"
-        direct_text = clean_text if clean_text.startswith("[") else f"{prefix} {clean_text}"
+        prefix = "[WATCHDOG RECOVERED]" if safe_kind == "cron_unreachable_recovered" else "[WATCHDOG]"
+        direct_text = (clean_text if clean_text.startswith("[") else f"{prefix} {clean_text}")[:500]
         try:
             resp = requests.post(
                 f"https://api.telegram.org/bot{token}/sendMessage",
                 json={"chat_id": chat_id, "text": direct_text},
                 timeout=10,
             )
-            return 200 <= resp.status_code < 300 and bool((resp.json() or {}).get("ok"))
-        except (requests.RequestException, ValueError):
+            ok = 200 <= resp.status_code < 300 and bool((resp.json() or {}).get("ok"))
+            _log_watchdog(f"alert channel=direct kind={safe_kind} status={resp.status_code} sent={ok}")
+            return ok
+        except (requests.RequestException, ValueError) as exc:
+            _log_watchdog(f"alert channel=direct kind={safe_kind} status=err reason={type(exc).__name__} sent=False")
             return False
 
     alert_url = _worker_watchdog_alert_url()
     secret = _registration_secret()
     if not alert_url or not secret:
+        _log_watchdog(f"alert channel=relay kind={safe_kind} status=skip reason=missing_config sent=False")
         return False
-    safe_kind = kind if kind in {"cron_stale", "cron_unreachable_recovered", "cookie_low", "other"} else "other"
+    # Worker already prepends [WATCHDOG], so strip any leading [WATCHDOG] / [WATCHDOG RECOVERED] prefix.
+    relay_text = re.sub(r"^(?:\[WATCHDOG(?:\s+RECOVERED)?\]\s*)+", "", clean_text, flags=re.IGNORECASE).strip()[:500]
     try:
         resp = requests.post(
             alert_url,
@@ -263,17 +273,71 @@ def _send_admin_telegram(text: str, *, kind: str = "other") -> bool:
                 "x-render-registration-secret": secret,
                 "user-agent": "clean-webhook-checker/watchdog-1.0",
             },
-            json={"kind": safe_kind, "text": clean_text},
+            json={"kind": safe_kind, "text": relay_text},
             timeout=(3, _request_timeout()),
         )
         if not 200 <= resp.status_code < 300:
+            _log_watchdog(f"alert channel=relay kind={safe_kind} status={resp.status_code} sent=False")
             return False
         data = resp.json()
-        if isinstance(data, dict) and "sent" in data:
-            return bool(data.get("sent"))
-        return True
-    except (requests.RequestException, ValueError):
+        sent = bool(data.get("sent")) if isinstance(data, dict) and "sent" in data else True
+        reason = _sanitize_log_token(data.get("reason") if isinstance(data, dict) else "ok") or ("ok" if sent else "false")
+        _log_watchdog(f"alert channel=relay kind={safe_kind} status={resp.status_code} sent={sent} reason={reason}")
+        return sent
+    except (requests.RequestException, ValueError) as exc:
+        _log_watchdog(f"alert channel=relay kind={safe_kind} status=err reason={type(exc).__name__} sent=False")
         return False
+
+
+def _sanitize_log_token(value: Any) -> str:
+    return re.sub(r"[^A-Za-z0-9_.:-]+", "_", str(value or "")).strip("_")[:48]
+
+
+def _format_cron_summary(report: dict[str, Any]) -> str:
+    if not report.get("checked"):
+        return f"cron checked=False reason={_sanitize_log_token(report.get('reason') or 'unknown')}"
+    status = report.get("statusCode")
+    status_str = str(status) if status is not None else "err"
+    reachable = bool(report.get("reachable"))
+    if not reachable:
+        return (
+            f"cron status={status_str} reachable=False alerted={bool(report.get('alerted'))} "
+            f"reason={_sanitize_log_token(report.get('reason') or 'err')}"
+        )
+    if report.get("cronEnabled") is False:
+        return f"cron status={status_str} reachable=True enabled=False"
+    if "missingLastRunStreak" in report:
+        return (
+            f"cron status={status_str} reachable=True age=None "
+            f"missing_streak={int(report['missingLastRunStreak'])} alerted={bool(report.get('alerted'))}"
+        )
+    if "staleSec" in report:
+        return (
+            f"cron status={status_str} reachable=True stale_sec={int(report['staleSec'])} "
+            f"alerted={bool(report.get('alerted'))}"
+        )
+    age_val = report.get("ageSec")
+    age_str = str(int(age_val)) if isinstance(age_val, (int, float)) else "unknown"
+    return (
+        f"cron status={status_str} reachable=True age_sec={age_str} "
+        f"recovered={bool(report.get('recovered'))}"
+    )
+
+
+def _format_cookie_summary(report: dict[str, Any]) -> str:
+    if not report.get("checked"):
+        return f"cookie checked=False reason={_sanitize_log_token(report.get('reason') or 'skip')}"
+    return (
+        f"cookie live={int(report.get('live') or 0)}/{int(report.get('total') or 0)} "
+        f"alerted={bool(report.get('alerted'))}"
+    )
+
+
+def _log_watchdog(message: str) -> None:
+    try:
+        print(f"[watchdog] {message}", flush=True)
+    except Exception:
+        pass
 
 
 def _worker_watchdog_url() -> str:

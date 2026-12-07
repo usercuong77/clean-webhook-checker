@@ -1,3 +1,5 @@
+import contextlib
+import io
 import time
 import unittest
 from unittest.mock import Mock, patch
@@ -200,8 +202,52 @@ class Round3HardeningTests(unittest.TestCase):
         self.assertEqual(relay_calls[0][0], "https://worker.example/internal/watchdog-alert")
         self.assertEqual(relay_calls[0][1]["x-render-registration-secret"], "sec")
         self.assertEqual(relay_calls[0][2]["kind"], "cron_stale")
+        self.assertFalse(relay_calls[0][2]["text"].startswith("[WATCHDOG"))
         self.assertLessEqual(len(relay_calls[0][2]["text"]), 500)
         self.assertEqual(relay_calls[1][2]["kind"], "cron_unreachable_recovered")
+        self.assertFalse(relay_calls[1][2]["text"].startswith("[WATCHDOG"))
+
+    @patch.dict(
+        "os.environ",
+        {
+            "CLOUDFLARE_RENDER_REGISTER_URL": "https://worker.example/admin/render/register",
+            "RENDER_REGISTRATION_SECRET": "super_secret_token_do_not_log",
+            "LEAD_TELEGRAM_BOT_TOKEN": "",
+            "LEAD_TELEGRAM_CHAT_ID": "",
+        },
+    )
+    def test_watchdog_relay_strips_prefix_and_logs_summary_without_secrets(self):
+        core_config.get_config.cache_clear()
+        healthy_resp = Mock(status_code=200)
+        healthy_resp.json.return_value = {"ok": True, "uidCronEnabled": True, "uidLastRunAgeSec": 18}
+        relay_resp = Mock(status_code=202)
+        relay_resp.json.return_value = {"sent": True, "reason": "ok"}
+        cookie_low = {"ok": True, "total": 5, "usable": 5, "live": 0, "dead": 5}
+        relay_calls: list[dict] = []
+
+        def fake_post(url, headers=None, json=None, timeout=10):
+            relay_calls.append(json or {})
+            return relay_resp
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), patch(
+            "app_modules.core.watchdog.requests.get", return_value=healthy_resp
+        ), patch("app_modules.core.watchdog.requests.post", side_effect=fake_post), patch(
+            "app_modules.core.watchdog.get_cookie_status", return_value=cookie_low
+        ):
+            result = watchdog.run_watchdog_once(now_monotonic=120.0)
+            sent_dup_prefixed = watchdog._send_admin_telegram(
+                "[WATCHDOG] [WATCHDOG RECOVERED] Cookie test text",
+                kind="cookie_low",
+            )
+
+        out = buf.getvalue()
+        self.assertTrue(result["cookie"]["alerted"])
+        self.assertTrue(sent_dup_prefixed)
+        self.assertIn("[watchdog] alert channel=relay kind=cookie_low status=202 sent=True reason=ok", out)
+        self.assertIn("[watchdog] cron status=200 reachable=True age_sec=18 recovered=False | cookie live=0/5 alerted=True", out)
+        self.assertNotIn("super_secret_token_do_not_log", out)
+        self.assertEqual(relay_calls[1]["text"], "Cookie test text")
 
     def test_remote_cookie_cache_reloads_cleanly_under_lock(self):
         resp = Mock(status_code=200)
