@@ -1,7 +1,9 @@
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
-from time import perf_counter
+from time import monotonic, perf_counter
 import os
+import threading
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -660,12 +662,82 @@ def _resolver_debug_summary(resolved) -> dict[str, Any]:
     }
 
 
+_BULK_UID_CACHE_LOCK = threading.Lock()
+_BULK_UID_CACHE: "OrderedDict[tuple[str, str], tuple[float, dict[str, Any]]]" = OrderedDict()
+_BULK_UID_CACHE_MAX = 2048
+_DEFAULT_CHECK_INPUT = check_input
+
+
+def clear_realtime_bulk_cache() -> None:
+    """Clear short-TTL realtime bulk UID result cache."""
+    with _BULK_UID_CACHE_LOCK:
+        _BULK_UID_CACHE.clear()
+
+
+def _realtime_bulk_uid_cache_ttl() -> float:
+    try:
+        return max(0.0, min(float(os.getenv("REALTIME_BULK_UID_CACHE_TTL_SEC", "20")), 60.0))
+    except ValueError:
+        return 20.0
+
+
+def _bulk_uid_cache_key(job: RealtimeBulkJob, raw_input: str) -> tuple[str, str] | None:
+    if job.includeName:
+        return None
+    normalized_mode = (job.mode or "all").strip().lower()
+    if normalized_mode not in {"1", "all"}:
+        return None
+    return (raw_input, normalized_mode)
+
+
+def _bulk_uid_cache_get(key: tuple[str, str], ttl: float) -> dict[str, Any] | None:
+    if ttl <= 0:
+        return None
+    now = monotonic()
+    with _BULK_UID_CACHE_LOCK:
+        entry = _BULK_UID_CACHE.get(key)
+        if not entry:
+            return None
+        ts, payload = entry
+        if now - ts > ttl:
+            _BULK_UID_CACHE.pop(key, None)
+            return None
+        _BULK_UID_CACHE.move_to_end(key)
+        return dict(payload)
+
+
+def _bulk_uid_cache_set(key: tuple[str, str], item: dict[str, Any], ttl: float) -> None:
+    if ttl <= 0:
+        return
+    if not item.get("ok") or item.get("status") not in {"LIVE", "DIE"}:
+        return
+    with _BULK_UID_CACHE_LOCK:
+        _BULK_UID_CACHE[key] = (monotonic(), dict(item))
+        _BULK_UID_CACHE.move_to_end(key)
+        while len(_BULK_UID_CACHE) > _BULK_UID_CACHE_MAX:
+            _BULK_UID_CACHE.popitem(last=False)
+
+
+def _clone_realtime_uid_result(template: dict[str, Any], job_id: str, *, cached: bool = False) -> dict[str, Any]:
+    copied = dict(template)
+    if isinstance(copied.get("probes"), list):
+        copied["probes"] = list(copied["probes"])
+    copied["id"] = job_id
+    copied["type"] = "uid"
+    if cached:
+        copied["cached"] = True
+        copied["elapsedMs"] = 0
+    return copied
+
+
 def realtime_check_bulk(req: RealtimeBulkRequest) -> dict[str, Any]:
     started = perf_counter()
     jobs = list(req.jobs or [])
     results: list[dict[str, Any] | None] = [None] * len(jobs)
-    uid_tasks: list[tuple[int, RealtimeBulkJob, str, str]] = []
+    uid_groups: dict[tuple[str, str, bool], list[tuple[int, RealtimeBulkJob, str, str]]] = {}
     post_tasks: list[tuple[int, RealtimeBulkJob, str, str]] = []
+    cache_enabled = check_input is _DEFAULT_CHECK_INPUT
+    cache_ttl = _realtime_bulk_uid_cache_ttl() if cache_enabled else 0.0
 
     for index, job in enumerate(jobs):
         job_id = (job.id or f"job_{index + 1}").strip()
@@ -680,30 +752,51 @@ def realtime_check_bulk(req: RealtimeBulkRequest) -> dict[str, Any]:
             continue
 
         if job_type == "uid":
-            uid_tasks.append((index, job, job_id, raw_input))
+            cache_key = _bulk_uid_cache_key(job, raw_input) if cache_enabled else None
+            if cache_key is not None:
+                cached_item = _bulk_uid_cache_get(cache_key, cache_ttl)
+                if cached_item is not None:
+                    results[index] = _clone_realtime_uid_result(cached_item, job_id, cached=True)
+                    continue
+            dedupe_key = (raw_input, (job.mode or "all").strip().lower(), bool(job.includeName))
+            uid_groups.setdefault(dedupe_key, []).append((index, job, job_id, raw_input))
             continue
 
         post_tasks.append((index, job, job_id, raw_input))
 
+    uid_tasks = [group[0] for group in uid_groups.values()]
+    group_list = list(uid_groups.values())
+
+    def _assign_uid_group(group: list[tuple[int, RealtimeBulkJob, str, str]], outcome: dict[str, Any]) -> None:
+        _, lead_job, lead_id, lead_input = group[0]
+        if cache_enabled:
+            cache_key = _bulk_uid_cache_key(lead_job, lead_input)
+            if cache_key is not None:
+                _bulk_uid_cache_set(cache_key, outcome, cache_ttl)
+        results[group[0][0]] = _clone_realtime_uid_result(outcome, lead_id)
+        for dup_index, _, dup_id, _ in group[1:]:
+            results[dup_index] = _clone_realtime_uid_result(outcome, dup_id, cached=True)
+
     if uid_tasks:
         worker_count = _realtime_bulk_uid_worker_count(len(uid_tasks))
         if worker_count <= 1:
-            for index, job, job_id, raw_input in uid_tasks:
-                results[index] = _run_realtime_uid_job(job, job_id, raw_input)
+            for group in group_list:
+                _, job, job_id, raw_input = group[0]
+                _assign_uid_group(group, _run_realtime_uid_job(job, job_id, raw_input))
         else:
             with ThreadPoolExecutor(max_workers=worker_count) as executor:
                 future_map = {
-                    executor.submit(_run_realtime_uid_job, job, job_id, raw_input): index
-                    for index, job, job_id, raw_input in uid_tasks
+                    executor.submit(_run_realtime_uid_job, group[0][1], group[0][2], group[0][3]): group
+                    for group in group_list
                 }
                 for future in as_completed(future_map):
-                    index = future_map[future]
+                    group = future_map[future]
+                    index, job, job_id, _ = group[0]
                     try:
-                        results[index] = future.result()
+                        outcome = future.result()
                     except Exception as exc:
-                        job = jobs[index]
-                        job_id = (job.id or f"job_{index + 1}").strip()
-                        results[index] = _realtime_job_error(job_id, "uid", f"job_error:{type(exc).__name__}")
+                        outcome = _realtime_job_error(job_id, "uid", f"job_error:{type(exc).__name__}")
+                    _assign_uid_group(group, outcome)
 
     if post_tasks:
         worker_count = _realtime_bulk_post_worker_count(len(post_tasks))
@@ -787,10 +880,10 @@ def _realtime_job_error(job_id: str, job_type: str, reason: str) -> dict[str, An
 
 def _realtime_bulk_uid_worker_count(job_count: int) -> int:
     try:
-        configured = int(os.getenv("REALTIME_BULK_UID_MAX_WORKERS", "10"))
+        configured = int(os.getenv("REALTIME_BULK_UID_MAX_WORKERS", "6"))
     except ValueError:
-        configured = 10
-    return max(1, min(job_count, configured))
+        configured = 6
+    return max(1, min(job_count, configured, 24))
 
 
 def _realtime_bulk_post_worker_count(job_count: int) -> int:

@@ -329,16 +329,27 @@ async def _try_url(client: httpx.AsyncClient, url: str,
     return res
 
 
+def _canonical_cache_key(value: str, info: Optional[Dict[str, Any]] = None) -> str:
+    parsed = info if info is not None else normalize(value)
+    if "direct_uid" in parsed:
+        return f"uid:{parsed['direct_uid']}"
+    if "slug" in parsed:
+        return f"slug:{str(parsed['slug']).lower()}"
+    if "share_code" in parsed:
+        return f"share:{parsed['share_code']}"
+    return value.strip().rstrip("/").lower()
+
+
 async def resolve(client: httpx.AsyncClient, client_mob: httpx.AsyncClient,
                   value: str) -> Dict[str, Any]:
     t0 = time.time()
-    key = value.strip().rstrip("/")
+    info = normalize(value)
+    key = _canonical_cache_key(value, info)
 
     cached = cache_get(key)
     if cached:
-        return {**cached, "cached": True, "elapsed_ms": 0}
+        return {**cached, "input": value, "cached": True, "elapsed_ms": 0}
 
-    info = normalize(value)
     if "error" in info:
         return {"success": False, "reason": info["error"], "input": value,
                 "elapsed_ms": int((time.time() - t0) * 1000)}
