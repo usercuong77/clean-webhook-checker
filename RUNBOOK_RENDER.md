@@ -1,0 +1,82 @@
+# Runbook Vận Hành Render & Checker (`clean-webhook-checker`)
+
+> Tài liệu này giúp chủ hệ thống và bất kỳ người vận hành nào duy trì toàn bộ pool Render Checker **chạy liên tục 1 năm không phụ thuộc AI**.
+
+---
+
+## 1. Danh sách toàn bộ Node (10 Render + 1 HF đã tắt)
+
+Tất cả **10/10 node Render** cùng nối `autoDeploy: yes` vào repo GitHub `https://github.com/usercuong77/clean-webhook-checker` (nhánh **`main`**).
+
+| Nhóm / Tên Service | URL công khai | Service ID | Workspace (`tea-*`) | `REQUIRE_API_KEY` | Token trong `render_api_tokens.txt` | Trạng thái / Ghi chú |
+|---|---|---|---|---|---|---|
+| `clean-webhook-checker-auto-34bd3414` | `https://clean-webhook-checker-auto-34bd3414.onrender.com` | `srv-d8t2gfm7r5hc73eekb3g` | `tea-d8t280e7r5hc73eealt0` | **Bật (`1`)** | Có (dòng 1) | Active; self-register D1; có thể bật `WATCHDOG_ENABLED=1` |
+| `clean-webhook-checker-auto-0f2034b4` | `https://clean-webhook-checker-auto-0f2034b4.onrender.com` | `srv-d8t2h437uimc73dbnh7g` | `tea-d8t291u8bjmc73e77tgg` | **Bật (`1`)** | Có (dòng 2) | Active; self-register D1; node watchdog dự phòng thứ 2 |
+| `clean-webhook-checker-auto-d6c11502` | `https://clean-webhook-checker-auto-d6c11502.onrender.com` | `srv-d8t2hrb7uimc73dbo7cg` | `tea-d8t2a31o3t8c73d8eek0` | **Bật (`1`)** | Có (dòng 3) | Active; self-register D1 |
+| `clean-webhook-checker-auto-29c953c4` | `https://clean-webhook-checker-auto-29c953c4.onrender.com` | `srv-d8t2ifj6sc1c73e2qrrg` | `tea-d8t2adreo5us73d8k8b0` | **Bật (`1`)** | Có (dòng 4) | Active; self-register D1 |
+| `clean-webhook-checker-a6` | `https://clean-webhook-checker-a6.onrender.com` | `srv-d87jqb9s16ns73a8oqc0` | *(tài khoản cũ)* | **Tắt (`nokey=200`)** | **Chưa có** | Active; có self-register D1 |
+| `clean-webhook-checker` (primary) | `https://clean-webhook-checker.onrender.com` | *(chưa rõ)* | *(tài khoản cũ)* | **Tắt (`nokey=200`)** | **Chưa có** | Active; thiếu env self-register |
+| `clean-webhook-checker-a2` | `https://clean-webhook-checker-a2.onrender.com` | *(chưa rõ)* | *(tài khoản cũ)* | **Tắt (`nokey=200`)** | **Chưa có** | Active; thiếu env self-register |
+| `clean-webhook-checker-a3` | `https://clean-webhook-checker-a3.onrender.com` | *(chưa rõ)* | *(tài khoản cũ)* | **Tắt (`nokey=200`)** | **Chưa có** | Active; thiếu env self-register |
+| `clean-webhook-checker-a4` | `https://clean-webhook-checker-a4.onrender.com` | *(chưa rõ)* | *(tài khoản cũ)* | **Tắt (`nokey=200`)** | **Chưa có** | Active; thiếu env self-register |
+| `clean-webhook-checker-a5` | `https://clean-webhook-checker-a5.onrender.com` | *(chưa rõ)* | *(tài khoản cũ)* | **Tắt (`nokey=200`)** | **Chưa có** | Active; thiếu env self-register |
+| `clean-hf-checker-a1` (HuggingFace) | `https://cuong777-clean-hf-checker-a1.hf.space` | `hf-a1` | N/A | N/A | N/A | **Đã tắt (`enabled=0` trong D1)**, trả `503`, giữ tắt |
+
+> **Cảnh báo nguồn code:** Chỉ nhánh `main` của `Bot Workspace/07-ai-rebuild-clean/03-deploy/render/clean-webhook-checker` là code production thật. Thư mục `02-render-service/` chỉ là bản tham khảo cũ, **không** copy đè sang `clean-webhook-checker/`.
+
+---
+
+## 2. Biến môi trường quan trọng & Giá trị chuẩn
+
+| Biến env | Giá trị khuyến nghị | Ý nghĩa |
+|---|---|---|
+| `REQUIRE_API_KEY` | `"1"` *(trên node đã có key)* | Bắt buộc kiểm tra `x-api-key` với mọi API checker (`/health`, `/webhook/*` vẫn public) |
+| `UID_CHECKER_API_KEY` | *(trùng `RENDER_API_KEY` của CF Worker)* | Không in giá trị secret ra log/git |
+| `REALTIME_BULK_UID_MAX_WORKERS` | `"6"` *(vùng an toàn `4–8`)* | Số thread đồng thời trong `/realtime/check-bulk` trên 1 node |
+| `REALTIME_HTTP_POOL` | `"1"` *(tắt bằng `"0"`)* | Bật pool `httpx` HTTP/1.1 keep-alive; đặt `"0"` để rollback về `requests.get` tức thì |
+| `REALTIME_429_BACKOFF` | `"1"` | Giảm tốc nhẹ khi gặp HTTP 429 / Graph rate-limit, luôn trả `UNKNOWN` |
+| `REALTIME_BULK_UID_CACHE_TTL_SEC` | `"20"` | Cache ngắn hạn (giây) chỉ cho `LIVE`/`DIE` trong `/realtime/check-bulk` (`0` = tắt) |
+| `MODE1_HTTP_POOL_MAX_AGE_SEC` | `"1800"` | Tự làm mới kết nối `httpx` sau 30 phút (hoặc `MODE1_HTTP_POOL_MAX_USES=10000`) |
+| `PROFILE_NAME_LOOKUP_ENABLED` | `"0"` | Tắt probe lấy tên khi `/check` để tiết kiệm request FB |
+| `CLOUDFLARE_RENDER_REGISTER_URL` | `.../admin/render/register` | URL Worker để node tự đăng ký vào D1 khi khởi động (retry 5s/15s/45s) |
+| `RENDER_REGISTRATION_SECRET` | *(bí mật chung Worker)* | Xác thực tự đăng ký + cookie pool + watchdog Worker |
+| `WATCHDOG_ENABLED` | `"0"` *(chỉ `"1"` trên tối đa 2 node)* | Bật luồng giám sát CF cron (`>10p` im -> cảnh báo Telegram) & cookie FB (`live<=1`) |
+| `LEAD_TELEGRAM_BOT_TOKEN` / `LEAD_TELEGRAM_CHAT_ID` | *(đã có trên `auto-*`)* | Kênh gửi tin `/webhook/lead` và cảnh báo watchdog (không nạp token bot chính) |
+
+---
+
+## 3. Quy trình thêm Node mới (mục tiêu mở rộng 10 -> 100 Node Free)
+
+1. **Giới hạn sống còn của Render Free:** Mỗi tài khoản/workspace chỉ có **750 giờ miễn phí/tháng** (`1` tháng 31 ngày = `744 giờ` -> chỉ dư `6 giờ`).
+   - **BẮT BUỘC:** **1 tài khoản Render Free = tối đa 1 Web Service chạy 24/7**. Tuyệt đối không tạo node test hoặc preview service trong cùng workspace production (sẽ gây `render_free_hours_suspended`).
+2. **Tạo hàng loạt bằng script chuẩn:**
+   - Thêm token & label tài khoản mới vào `Bot Workspace/07-ai-rebuild-clean/03-deploy/render/Render Auto-Provision/render_accounts.local.json`.
+   - Đảm bảo `env` mẫu có `UID_CHECKER_API_KEY`, `REQUIRE_API_KEY=1`, `REALTIME_BULK_UID_MAX_WORKERS=6`, `WATCHDOG_ENABLED=0`.
+   - Chạy dry-run trước: `.\provision_render_pool.ps1` rồi áp dụng: `.\provision_render_pool.ps1 -Apply`.
+3. **Keep-alive trên Cloudflare Worker:** Worker đã dùng `render_keepalive.ts` xoay vòng mỗi 10 phút (`max 12 node/lần`, đủ phủ `100` node). Luôn kiểm tra tổng subrequest của Worker (trần Free `50` subrequest/invocation).
+
+---
+
+## 4. Quy trình Rollback khẩn cấp
+
+1. **Tắt nhanh pool `httpx` KHÔNG cần deploy lại code (~5 giây):**
+   - Dùng Render Dashboard hoặc API **cập nhật 1 biến duy nhất** `REALTIME_HTTP_POOL` = `"0"` rồi nhấn **Manual Deploy** / `POST /v1/services/{id}/deploys`.
+2. **Rollback cả phiên bản code:**
+   - Trên Render Dashboard -> mục **Events / Deploys** -> bấm **Rollback to this deploy** tại commit ổn định trước đó (`be7533102943` hoặc `pre-claude-20261207`), **HOẶC** dùng `git revert` trên nhánh `main` repo `usercuong77/clean-webhook-checker`.
+3. **CẤM dùng `PUT /services/{id}/env-vars` ghi đè cả mảng** (kể cả `sync_render_env.ps1` không đủ env) — chỉ cập nhật từng biến bằng `PUT /v1/services/{id}/env-vars/{envVarKey}` để không làm mất 26 env sẵn có.
+
+---
+
+## 5. Việc chủ hệ thống cần làm (khi rảnh)
+
+1. **Nạp lại Cookie Facebook (hiện `5/5` đã chết):**
+   - Lưu ý: kiểm tra UID `LIVE`/`DIE` cơ bản (`/check`, `/realtime/check-bulk`) vẫn chạy **100% không cần cookie**. Tuy nhiên `/checktick` (hồ sơ khóa) và `/checkpost` (bị chặn login) cần cookie sống.
+   - Dùng lệnh Telegram admin `/addcookie` để nạp 2–5 cookie mới, sau đó chạy `/cookies` kiểm tra `live > 0`.
+2. **Cung cấp Render API token (hoặc bật tay trên Dashboard) cho 6 node cũ (`primary`, `a2..a6`):**
+   - Vào từng tài khoản Render của 6 node này -> *Account Settings -> API Keys* -> tạo token và thêm vào `render_api_tokens.txt` (hoặc vào thẳng tab *Environment* của từng service trên Dashboard):
+     - Thêm `UID_CHECKER_API_KEY` = *(trùng key của `auto-*` / `RENDER_API_KEY` Worker)*.
+     - Thêm `REQUIRE_API_KEY` = `"1"`.
+     - *(Nên thêm trên `primary`, `a2..a5`):* `CLOUDFLARE_RENDER_REGISTER_URL` & `RENDER_REGISTRATION_SECRET` để tự đăng ký lại D1 khi restart.
+     - Sau khi lưu env, nhớ bấm **Manual Deploy -> Deploy latest commit** để service nạp env mới.
+3. **(Tùy chọn miễn phí) Cắm UptimeRobot / Cron-job.org cho 2 node Watchdog:**
+   - Khi đã bật `WATCHDOG_ENABLED="1"` trên `auto-34bd3414` và `auto-0f2034b4`, tạo 1 monitor HTTP miễn phí (chu kỳ 5 phút) gọi `GET https://clean-webhook-checker-auto-34bd3414.onrender.com/health` để giữ node watchdog thức 24/7 ngay cả nếu Cloudflare cron ngưng quá 15 phút.

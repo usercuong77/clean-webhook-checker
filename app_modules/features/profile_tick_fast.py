@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -25,7 +26,26 @@ from app_modules.resolvers.fb_uid_lite_adapter import resolve_uid_with_lite_sync
 from app_modules.resolvers.facebook_uid_resolver import extract_uid_from_url, normalize_uid, normalize_url_input
 
 
-_UID_RESOLVE_EXECUTOR = ThreadPoolExecutor(max_workers=4)
+_EXECUTOR_LOCK = threading.Lock()
+_UID_RESOLVE_EXECUTOR: ThreadPoolExecutor | None = ThreadPoolExecutor(max_workers=4)
+
+
+def _get_uid_resolve_executor() -> ThreadPoolExecutor:
+    global _UID_RESOLVE_EXECUTOR
+    with _EXECUTOR_LOCK:
+        if _UID_RESOLVE_EXECUTOR is None:
+            _UID_RESOLVE_EXECUTOR = ThreadPoolExecutor(max_workers=4)
+        return _UID_RESOLVE_EXECUTOR
+
+
+def shutdown_profile_tick_fast_executor() -> None:
+    """Shut down the shared UID lookup executor on app lifespan exit."""
+    global _UID_RESOLVE_EXECUTOR
+    with _EXECUTOR_LOCK:
+        executor = _UID_RESOLVE_EXECUTOR
+        _UID_RESOLVE_EXECUTOR = None
+    if executor is not None:
+        executor.shutdown(wait=False, cancel_futures=True)
 
 
 @dataclass(frozen=True)
@@ -195,7 +215,7 @@ def _run_cookie_fast(
     accounts = first_cookie_accounts(force_cookie)
     uid_future: Future[str] | None = None
     if not uid and username:
-        uid_future = _UID_RESOLVE_EXECUTOR.submit(resolve_username_uid_fast, target)
+        uid_future = _get_uid_resolve_executor().submit(resolve_username_uid_fast, target)
     if not accounts:
         return FastProfileTickResult(
             uid=uid,

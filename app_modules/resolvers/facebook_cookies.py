@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 import base64
 from dataclasses import dataclass, field
@@ -42,6 +43,7 @@ DEFAULT_REMOTE_COOKIE_POOL_URL = (
 )
 
 COOKIE_METADATA_KEYS = {"__user_agent", "_user_agent", "useragent"}
+_REMOTE_CACHE_LOCK = threading.Lock()
 _REMOTE_CACHE: dict[str, Any] = {"expires_at": 0.0, "accounts": []}
 
 
@@ -110,8 +112,9 @@ def load_cookie_accounts(
 
 
 def reload_cookie_accounts_cache() -> None:
-    _REMOTE_CACHE["expires_at"] = 0.0
-    _REMOTE_CACHE["accounts"] = []
+    with _REMOTE_CACHE_LOCK:
+        _REMOTE_CACHE["expires_at"] = 0.0
+        _REMOTE_CACHE["accounts"] = []
 
 
 def cookie_header(account: CookieAccount) -> str:
@@ -299,9 +302,10 @@ def _load_remote_cookie_accounts(environ: Mapping[str, str]) -> list[CookieAccou
         return []
 
     now = time.time()
-    cached_accounts = list(_REMOTE_CACHE.get("accounts") or [])
-    if cached_accounts and float(_REMOTE_CACHE.get("expires_at") or 0) > now:
-        return cached_accounts
+    with _REMOTE_CACHE_LOCK:
+        cached_accounts = list(_REMOTE_CACHE.get("accounts") or [])
+        if cached_accounts and float(_REMOTE_CACHE.get("expires_at") or 0) > now:
+            return cached_accounts
 
     try:
         response = requests.get(
@@ -321,8 +325,9 @@ def _load_remote_cookie_accounts(environ: Mapping[str, str]) -> list[CookieAccou
 
     accounts = _accounts_from_payload(payload.get("accounts"), "remote_cookie_pool")
     if accounts:
-        _REMOTE_CACHE["accounts"] = accounts
-        _REMOTE_CACHE["expires_at"] = now + _remote_ttl(environ)
+        with _REMOTE_CACHE_LOCK:
+            _REMOTE_CACHE["accounts"] = accounts
+            _REMOTE_CACHE["expires_at"] = time.time() + _remote_ttl(environ)
         return list(accounts)
 
     return cached_accounts

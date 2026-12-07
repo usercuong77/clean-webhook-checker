@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 import hmac
 import html
 import os
@@ -28,13 +29,34 @@ from app_modules.api.controller import (
     viplike_order_input,
     viplike_packages_input,
 )
+from app_modules.checkers.probes.mode1_graph_public import reset_mode1_http_client
 from app_modules.core.config import get_config
-from app_modules.core.render_registration import schedule_render_registration
+from app_modules.core.render_registration import schedule_render_registration, stop_render_registration
 from app_modules.core.render_scheduler import schedule_gateway_cron
+from app_modules.core.watchdog import schedule_watchdog, stop_watchdog
+from app_modules.features.profile_tick_fast import shutdown_profile_tick_fast_executor
 from app_modules.telegram.telegram_relay import relay_status, relay_telegram_webhook
 
 
-app = FastAPI(title="Clean Webhook Checker", version="step16-clean-webhook-checker-local")
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    schedule_render_registration()
+    schedule_gateway_cron()
+    schedule_watchdog()
+    try:
+        yield
+    finally:
+        stop_render_registration()
+        stop_watchdog()
+        reset_mode1_http_client()
+        shutdown_profile_tick_fast_executor()
+
+
+app = FastAPI(
+    title="Clean Webhook Checker",
+    version="step16-clean-webhook-checker-local",
+    lifespan=lifespan,
+)
 
 _default_origins = [
     "https://lamquoccuong.com",
@@ -82,10 +104,7 @@ class LeadMessageRequest(BaseModel):
     message: str = Field(default="", max_length=2500)
 
 
-@app.on_event("startup")
-def startup_register_render_service() -> None:
-    schedule_render_registration()
-    schedule_gateway_cron()
+# Startup/shutdown lifecycle is handled by the FastAPI lifespan context manager above.
 
 
 def require_api_key(x_api_key: str | None) -> None:

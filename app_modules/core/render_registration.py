@@ -1,16 +1,52 @@
 import os
 import threading
-from typing import Any
+from typing import Any, Sequence
 
 import requests
 
 from app_modules.core.config import get_config
 
 
+_REGISTRATION_STOP_EVENT = threading.Event()
+_NON_RETRYABLE_REASONS = frozenset({
+    "missing_register_url",
+    "missing_registration_secret",
+    "missing_public_base_url",
+})
+DEFAULT_RETRY_DELAYS_SEC: tuple[float, ...] = (5.0, 15.0, 45.0)
+
+
 def schedule_render_registration() -> None:
     """Register this Render service with the Cloudflare gateway in the background."""
-    thread = threading.Thread(target=register_render_service_once, name="render-self-register", daemon=True)
+    _REGISTRATION_STOP_EVENT.clear()
+    thread = threading.Thread(
+        target=register_render_service_with_retries,
+        name="render-self-register",
+        daemon=True,
+    )
     thread.start()
+
+
+def stop_render_registration() -> None:
+    """Signal any pending startup registration retry sleep to stop cleanly."""
+    _REGISTRATION_STOP_EVENT.set()
+
+
+def register_render_service_with_retries(
+    retry_delays: Sequence[float] = DEFAULT_RETRY_DELAYS_SEC,
+) -> dict[str, Any]:
+    """Attempt startup registration and retry transiently failed calls with backoff."""
+    result = register_render_service_once()
+    if result.get("ok") or result.get("reason") in _NON_RETRYABLE_REASONS:
+        return result
+
+    for delay in retry_delays:
+        if _REGISTRATION_STOP_EVENT.wait(max(0.0, float(delay))):
+            break
+        result = register_render_service_once()
+        if result.get("ok") or result.get("reason") in _NON_RETRYABLE_REASONS:
+            return result
+    return result
 
 
 def register_render_service_once() -> dict[str, Any]:

@@ -12,9 +12,18 @@ from app_modules.core.config import get_config
 from app_modules.checkers.probe_result import ProbeResult
 
 
+class _ManagedGraphClient:
+    def __init__(self, client: httpx.Client) -> None:
+        self.client = client
+        self.created_at = time.monotonic()
+        self.uses = 0
+        self.active_refs = 0
+        self.retired = False
+
+
 _DEFAULT_REQUESTS_GET = requests.get
 _GRAPH_CLIENT_LOCK = threading.Lock()
-_GRAPH_HTTP_CLIENT: httpx.Client | None = None
+_GRAPH_CLIENT_HOLDER: _ManagedGraphClient | None = None
 _RATE_LIMIT_LOCK = threading.Lock()
 _RATE_LIMIT_UNTIL = 0.0
 _RATE_LIMIT_STREAK = 0
@@ -71,26 +80,103 @@ def reset_mode1_rate_limit_state() -> None:
         _RATE_LIMIT_STREAK = 0
 
 
-def _get_graph_client() -> httpx.Client:
-    """Reuse one SSLContext and HTTP/1.1 keep-alive pool across worker threads."""
-    global _GRAPH_HTTP_CLIENT
+def _pool_max_age_sec() -> float:
+    try:
+        return max(30.0, min(float(os.getenv("MODE1_HTTP_POOL_MAX_AGE_SEC", "1800")), 86400.0))
+    except ValueError:
+        return 1800.0
+
+
+def _pool_max_uses() -> int:
+    try:
+        return max(100, min(int(os.getenv("MODE1_HTTP_POOL_MAX_USES", "10000")), 1_000_000))
+    except ValueError:
+        return 10000
+
+
+def _new_graph_httpx_client() -> httpx.Client:
+    return httpx.Client(
+        http2=False,
+        follow_redirects=True,
+        limits=httpx.Limits(max_keepalive_connections=16, max_connections=24),
+    )
+
+
+def _should_recycle_holder(holder: _ManagedGraphClient) -> bool:
+    if holder.retired or holder.client.is_closed:
+        return True
+    if holder.uses >= _pool_max_uses():
+        return True
+    if (time.monotonic() - holder.created_at) >= _pool_max_age_sec():
+        return True
+    return False
+
+
+def _acquire_graph_client() -> _ManagedGraphClient:
+    """Acquire a ref-counted pooled httpx.Client, safely recycling stale/aged clients."""
+    global _GRAPH_CLIENT_HOLDER
+    to_close: httpx.Client | None = None
     with _GRAPH_CLIENT_LOCK:
-        if _GRAPH_HTTP_CLIENT is None or _GRAPH_HTTP_CLIENT.is_closed:
-            _GRAPH_HTTP_CLIENT = httpx.Client(
-                http2=False,
-                follow_redirects=True,
-                limits=httpx.Limits(max_keepalive_connections=16, max_connections=24),
-            )
-        return _GRAPH_HTTP_CLIENT
+        holder = _GRAPH_CLIENT_HOLDER
+        if holder is None or _should_recycle_holder(holder):
+            if holder is not None:
+                holder.retired = True
+                if holder.active_refs <= 0 and not holder.client.is_closed:
+                    to_close = holder.client
+            holder = _ManagedGraphClient(_new_graph_httpx_client())
+            _GRAPH_CLIENT_HOLDER = holder
+        holder.uses += 1
+        holder.active_refs += 1
+    if to_close is not None:
+        to_close.close()
+    return holder
+
+
+def _release_graph_client(holder: _ManagedGraphClient) -> None:
+    to_close: httpx.Client | None = None
+    with _GRAPH_CLIENT_LOCK:
+        holder.active_refs = max(0, holder.active_refs - 1)
+        if holder.retired and holder.active_refs == 0 and not holder.client.is_closed:
+            to_close = holder.client
+    if to_close is not None:
+        to_close.close()
+
+
+def _get_graph_client() -> httpx.Client:
+    """Return current pooled httpx.Client (retained for direct call sites and test mocks)."""
+    global _GRAPH_CLIENT_HOLDER
+    to_close: httpx.Client | None = None
+    with _GRAPH_CLIENT_LOCK:
+        holder = _GRAPH_CLIENT_HOLDER
+        if holder is None or _should_recycle_holder(holder):
+            if holder is not None:
+                holder.retired = True
+                if holder.active_refs <= 0 and not holder.client.is_closed:
+                    to_close = holder.client
+            holder = _ManagedGraphClient(_new_graph_httpx_client())
+            _GRAPH_CLIENT_HOLDER = holder
+        client = holder.client
+    if to_close is not None:
+        to_close.close()
+    return client
+
+
+_DEFAULT_GET_GRAPH_CLIENT = _get_graph_client
 
 
 def reset_mode1_http_client() -> None:
-    """Close and reset the shared keep-alive client (primarily for clean test isolation)."""
-    global _GRAPH_HTTP_CLIENT
+    """Retire and close the pooled client safely (immediately if idle, else on last release)."""
+    global _GRAPH_CLIENT_HOLDER
+    to_close: httpx.Client | None = None
     with _GRAPH_CLIENT_LOCK:
-        if _GRAPH_HTTP_CLIENT is not None and not _GRAPH_HTTP_CLIENT.is_closed:
-            _GRAPH_HTTP_CLIENT.close()
-        _GRAPH_HTTP_CLIENT = None
+        holder = _GRAPH_CLIENT_HOLDER
+        _GRAPH_CLIENT_HOLDER = None
+        if holder is not None:
+            holder.retired = True
+            if holder.active_refs <= 0 and not holder.client.is_closed:
+                to_close = holder.client
+    if to_close is not None:
+        to_close.close()
 
 
 def probe_mode1_graph_public(uid: str) -> ProbeResult:
@@ -117,12 +203,22 @@ def probe_mode1_graph_public(uid: str) -> ProbeResult:
                 timeout=config.request_timeout_seconds,
                 allow_redirects=True,
             )
-        else:
+        elif _get_graph_client is not _DEFAULT_GET_GRAPH_CLIENT:
             response = _get_graph_client().get(
                 url,
                 headers=_GRAPH_HEADERS,
                 timeout=config.request_timeout_seconds,
             )
+        else:
+            holder = _acquire_graph_client()
+            try:
+                response = holder.client.get(
+                    url,
+                    headers=_GRAPH_HEADERS,
+                    timeout=config.request_timeout_seconds,
+                )
+            finally:
+                _release_graph_client(holder)
     except (httpx.HTTPError, requests.RequestException) as exc:
         return ProbeResult(
             status="UNKNOWN",
