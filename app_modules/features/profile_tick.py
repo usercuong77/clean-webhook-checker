@@ -92,6 +92,14 @@ VERIFIED_MARKER_PATTERNS = [
     re.compile(r'"is_verified"\s*:\s*true', re.IGNORECASE),
     re.compile(r'"isVerified"\s*:\s*true', re.IGNORECASE),
 ]
+VERIFIED_NEGATIVE_MARKER_PATTERNS = [
+    re.compile(r'"show_verified_badge_on_profile"\s*:\s*false', re.IGNORECASE),
+    re.compile(r'"is_verified"\s*:\s*false', re.IGNORECASE),
+    re.compile(r'"isVerified"\s*:\s*false', re.IGNORECASE),
+    re.compile(r'show_verified_badge_on_profile\\+"\s*:\s*false', re.IGNORECASE),
+    re.compile(r'is_verified\\+"\s*:\s*false', re.IGNORECASE),
+    re.compile(r'isVerified\\+"\s*:\s*false', re.IGNORECASE),
+]
 INVISIBLE_INPUT_CHARS_RE = re.compile(r"[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFE0E\uFE0F]")
 PROFILE_HEADER_CONTEXT_MARKERS = (
     "profile_header_renderer",
@@ -168,6 +176,7 @@ class ProfileTickResult:
     http_code: int
     probes: list[dict[str, Any]] = field(default_factory=list)
     used_cookie: bool = False
+    verified_negative: bool = False
 
 @dataclass(frozen=True)
 class FetchResult:
@@ -324,7 +333,7 @@ def resolve_profile_tick_from_input(raw_input: str, force_cookie: bool = False) 
                 probes=probes,
                 forced=False,
             )
-            if cookie.verified_label or cookie.name:
+            if cookie.verified_label or cookie.name or cookie.verified_negative:
                 return cookie
         return public_name_result or public
         unwrapped = _first_login_next_target_from_probes(probes)
@@ -608,6 +617,7 @@ def _resolve_profile_tick_no_cookie(
     probes: list[dict[str, Any]],
 ) -> ProfileTickResult:
     best_name_result: ProfileTickResult | None = None
+    best_negative_result: ProfileTickResult | None = None
     seen_unwrapped: set[str] = set()
     extra_after_name = 0
     max_extra_after_name = _public_tick_name_only_extra_probe_count()
@@ -633,8 +643,13 @@ def _resolve_profile_tick_no_cookie(
                 return result
             if _public_tick_miss_is_terminal(result):
                 return result
-            if result.name and best_name_result is None:
+            if result.name and (
+                best_name_result is None
+                or (result.verified_negative and not best_name_result.verified_negative)
+            ):
                 best_name_result = result
+            if result.verified_negative and best_negative_result is None:
+                best_negative_result = result
         if best_name_result and max_extra_after_name <= 0:
             break
         if best_name_result and had_name_before:
@@ -644,6 +659,8 @@ def _resolve_profile_tick_no_cookie(
 
     if best_name_result:
         return best_name_result
+    if best_negative_result:
+        return best_negative_result
 
     return ProfileTickResult(
         name="",
@@ -670,14 +687,16 @@ def _resolve_profile_tick_with_cookie(
     forced: bool,
 ) -> ProfileTickResult:
     best_name_result: ProfileTickResult | None = None
+    best_negative_result: ProfileTickResult | None = None
     seen_unwrapped: set[str] = set()
     accounts = load_cookie_accounts()[:_tick_cookie_account_limit(forced)]
     for account_index, account in enumerate(accounts):
-        if not forced and account_index > 0 and best_name_result is None:
+        if not forced and account_index > 0 and best_name_result is None and best_negative_result is None:
             break
         if not account.is_usable:
             continue
         account_name_result: ProfileTickResult | None = None
+        account_negative_result: ProfileTickResult | None = None
         for url, headers, header_label in _cookie_tick_probe_candidates(normalized, uid, username, account):
             results = _profile_tick_results_from_candidate(
                 url=url,
@@ -698,11 +717,20 @@ def _resolve_profile_tick_with_cookie(
             for result in results:
                 if result.verified_label:
                     return result
-                if result.name and account_name_result is None:
+                if result.name and (
+                    account_name_result is None
+                    or (result.verified_negative and not account_name_result.verified_negative)
+                ):
                     account_name_result = result
+                if result.verified_negative and account_negative_result is None:
+                    account_negative_result = result
+        if account_negative_result and best_negative_result is None:
+            best_negative_result = account_negative_result
         if account_name_result:
             if not forced:
-                if best_name_result is None:
+                if best_name_result is None or (
+                    account_name_result.verified_negative and not best_name_result.verified_negative
+                ):
                     best_name_result = account_name_result
                 continue
             deep_result = _resolve_profile_tick_cookie_deep_verify(
@@ -718,13 +746,22 @@ def _resolve_profile_tick_with_cookie(
             )
             if deep_result and deep_result.verified_label:
                 return deep_result
-            if best_name_result is None:
-                best_name_result = account_name_result
+            if deep_result and deep_result.verified_negative and best_negative_result is None:
+                best_negative_result = deep_result
+            candidate_best = (
+                deep_result
+                if (deep_result and deep_result.verified_negative and not account_name_result.verified_negative)
+                else account_name_result
+            )
+            if best_name_result is None or (candidate_best.verified_negative and not best_name_result.verified_negative):
+                best_name_result = candidate_best
             if not forced:
                 continue
 
     if best_name_result:
         return best_name_result
+    if best_negative_result:
+        return best_negative_result
 
     return ProfileTickResult(
         name="",
@@ -755,6 +792,7 @@ def _resolve_profile_tick_cookie_deep_verify(
     headers = _cookie_desktop_headers(account)
     reason_prefix = "cookie_forced_deep" if forced else "cookie_fallback_deep"
     seen: set[str] = set()
+    fallback_negative: ProfileTickResult | None = None
     for url in _deep_cookie_tick_urls(normalized, uid, username):
         key = url.lower()
         if key in seen:
@@ -781,7 +819,9 @@ def _resolve_profile_tick_cookie_deep_verify(
                 if result.name:
                     return result
                 return _merge_tick_name_with_verified(name_result, result)
-    return None
+            if result.verified_negative and fallback_negative is None:
+                fallback_negative = result if result.name else _merge_tick_name_with_verified(name_result, result)
+    return fallback_negative
 
 
 def _merge_tick_name_with_verified(
@@ -800,6 +840,10 @@ def _merge_tick_name_with_verified(
         http_code=verified_result.http_code or name_result.http_code,
         probes=verified_result.probes,
         used_cookie=True,
+        verified_negative=bool(
+            not verified_result.verified_label
+            and (verified_result.verified_negative or name_result.verified_negative)
+        ),
     )
 
 
@@ -950,10 +994,11 @@ def _profile_tick_result_from_fetch(
     uid = raw_uid or extract_uid_from_url(fetch.final_url)
     name = extract_profile_name(fetch.text)
     verified_label = extract_profile_verified_label(fetch.text, name, uid)
+    verified_negative = False if verified_label else extract_profile_verified_negative(fetch.text, name, uid)
     display_name = _display_profile_name_value(name)
     username = raw_username or _profile_tick_username_from_url(fetch.final_url)
     canonical_url = fetch.final_url or fallback_canonical_url
-    reason = _profile_tick_reason(reason_prefix, name, verified_label, fetch)
+    reason = _profile_tick_reason(reason_prefix, name, verified_label, fetch, verified_negative=verified_negative)
     probe = _probe_record(
         source,
         canonical_url,
@@ -965,6 +1010,8 @@ def _profile_tick_result_from_fetch(
         verified_label=verified_label,
     )
     probe["usedCookie"] = used_cookie
+    if verified_negative:
+        probe["verifiedNegative"] = True
     probes.append(probe)
 
     return ProfileTickResult(
@@ -979,6 +1026,7 @@ def _profile_tick_result_from_fetch(
         http_code=fetch.http_code,
         probes=probes,
         used_cookie=used_cookie,
+        verified_negative=verified_negative,
     )
 
 
@@ -1213,6 +1261,22 @@ def extract_profile_name(html: str) -> str:
     return ""
 
 
+def _matches_scoped_verified_patterns(
+    header: str,
+    patterns: list[re.Pattern] | tuple[re.Pattern, ...],
+    profile_name: str = "",
+    profile_uid: str = "",
+) -> bool:
+    for pattern in patterns:
+        for match in pattern.finditer(header):
+            if (
+                _verified_window_is_profile_context(header, match.start(), profile_name)
+                and _verified_structured_marker_matches_owner(header, match.start(), profile_uid, pattern)
+            ):
+                return True
+    return False
+
+
 def extract_profile_verified_label(html: str, profile_name: str = "", profile_uid: str = "") -> str:
     text = str(html or "")
     if not text:
@@ -1233,15 +1297,17 @@ def extract_profile_verified_label(html: str, profile_name: str = "", profile_ui
     ):
         return VERIFIED_ACCOUNT_LABEL
 
-    for pattern in VERIFIED_MARKER_PATTERNS:
-        match = pattern.search(header)
-        if (
-            match
-            and _verified_window_is_profile_context(header, match.start(), profile_name)
-            and _verified_structured_marker_matches_owner(header, match.start(), profile_uid, pattern)
-        ):
-            return VERIFIED_ACCOUNT_LABEL
+    if _matches_scoped_verified_patterns(header, VERIFIED_MARKER_PATTERNS, profile_name, profile_uid):
+        return VERIFIED_ACCOUNT_LABEL
     return ""
+
+
+def extract_profile_verified_negative(html: str, profile_name: str = "", profile_uid: str = "") -> bool:
+    text = str(html or "")
+    if not text:
+        return False
+    header = text[:650000]
+    return _matches_scoped_verified_patterns(header, VERIFIED_NEGATIVE_MARKER_PATTERNS, profile_name, profile_uid)
 
 
 def _verified_structured_marker_matches_owner(
@@ -1259,16 +1325,22 @@ def _verified_structured_marker_matches_owner(
         return True
 
     local = header[max(0, marker_index - 1800): min(len(header), marker_index + 800)]
-    if uid in local:
-        return True
-
-    local_ids = set(
-        re.findall(
-            r'"(?:id|profile_id|profile_owner_id|profile_owner|actorid|actorID)"\s*:\s*"?(\d{5,20})',
+    marker_local_index = marker_index - max(0, marker_index - 1800)
+    id_matches = list(
+        re.finditer(
+            r'"(?:id|profile_id|profile_owner_id|profile_owner|actorid|actorID)"\s*:\s*"?(\d{1,20})',
             local,
             flags=re.IGNORECASE,
         )
     )
+    preceding_ids = [m for m in id_matches if m.start() <= marker_local_index]
+    nearest_id = max(preceding_ids, key=lambda m: m.start()) if preceding_ids else None
+    if nearest_id and nearest_id.group(1) != uid:
+        return False
+    if uid in local:
+        return True
+
+    local_ids = {m.group(1) for m in id_matches if len(m.group(1)) >= 5}
     return not local_ids
 
 
@@ -1513,13 +1585,24 @@ def _probe_record(
     return item
 
 
-def _profile_tick_reason(reason_prefix: str, name: str, verified_label: str, fetch: FetchResult) -> str:
+def _profile_tick_reason(
+    reason_prefix: str,
+    name: str,
+    verified_label: str,
+    fetch: FetchResult,
+    *,
+    verified_negative: bool = False,
+) -> str:
     if name and verified_label:
         return f"{reason_prefix}_name_and_verified_found"
-    if name:
-        return f"{reason_prefix}_name_found"
     if verified_label:
         return f"{reason_prefix}_verified_found"
+    if name and verified_negative:
+        return f"{reason_prefix}_name_and_not_verified_found"
+    if verified_negative:
+        return f"{reason_prefix}_not_verified_found"
+    if name:
+        return f"{reason_prefix}_name_found"
     unavailable_reason = _profile_tick_unavailable_reason(fetch)
     if unavailable_reason:
         return f"{reason_prefix}_{unavailable_reason}"

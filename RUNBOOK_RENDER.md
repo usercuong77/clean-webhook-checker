@@ -20,7 +20,7 @@ Tất cả **10/10 node Render** cùng nối `autoDeploy: yes` vào repo GitHub 
 | `clean-webhook-checker-a3` | `https://clean-webhook-checker-a3.onrender.com` | *(chưa rõ)* | *(tài khoản cũ)* | **Tắt (`nokey=200`)** | **Chưa có** | Active; thiếu env self-register |
 | `clean-webhook-checker-a4` | `https://clean-webhook-checker-a4.onrender.com` | *(chưa rõ)* | *(tài khoản cũ)* | **Tắt (`nokey=200`)** | **Chưa có** | Active; thiếu env self-register |
 | `clean-webhook-checker-a5` | `https://clean-webhook-checker-a5.onrender.com` | *(chưa rõ)* | *(tài khoản cũ)* | **Tắt (`nokey=200`)** | **Chưa có** | Active; thiếu env self-register |
-| `clean-hf-checker-a1` (HuggingFace) | `https://cuong777-clean-hf-checker-a1.hf.space` | `hf-a1` | N/A | N/A | N/A | **Đã tắt (`enabled=0` trong D1)**, trả `503`, giữ tắt |
+| `clean-hf-checker-a1` (HuggingFace) | `https://cuong777-clean-hf-checker-a1.hf.space` | `hf-a1` | N/A | N/A | N/A | **Đã tắt (`enabled=0` trong D1)**, trả `503`. **KHÔNG xóa dòng D1** nếu env `RENDER_CHECKER_URLS`/`RENDER_POOL_URLS` của Worker vẫn còn URL HF (vì Worker dùng danh sách `render_services` để chặn env fallback). |
 
 > **Cảnh báo nguồn code:** Chỉ nhánh `main` của `Bot Workspace/07-ai-rebuild-clean/03-deploy/render/clean-webhook-checker` là code production thật. Thư mục `02-render-service/` chỉ là bản tham khảo cũ, **không** copy đè sang `clean-webhook-checker/`.
 
@@ -49,11 +49,18 @@ Tất cả **10/10 node Render** cùng nối `autoDeploy: yes` vào repo GitHub 
 
 1. **Giới hạn sống còn của Render Free:** Mỗi tài khoản/workspace chỉ có **750 giờ miễn phí/tháng** (`1` tháng 31 ngày = `744 giờ` -> chỉ dư `6 giờ`).
    - **BẮT BUỘC:** **1 tài khoản Render Free = tối đa 1 Web Service chạy 24/7**. Tuyệt đối không tạo node test hoặc preview service trong cùng workspace production (sẽ gây `render_free_hours_suspended`).
-2. **Tạo hàng loạt bằng script chuẩn:**
-   - Thêm token & label tài khoản mới vào `Bot Workspace/07-ai-rebuild-clean/03-deploy/render/Render Auto-Provision/render_accounts.local.json`.
-   - Đảm bảo `env` mẫu có `UID_CHECKER_API_KEY`, `REQUIRE_API_KEY=1`, `REALTIME_BULK_UID_MAX_WORKERS=6`, `WATCHDOG_ENABLED=0`.
-   - Chạy dry-run trước: `.\provision_render_pool.ps1` rồi áp dụng: `.\provision_render_pool.ps1 -Apply`.
-3. **Keep-alive trên Cloudflare Worker:** Worker đã dùng `render_keepalive.ts` xoay vòng mỗi 10 phút (`max 12 node/lần`, đủ phủ `100` node). Luôn kiểm tra tổng subrequest của Worker (trần Free `50` subrequest/invocation).
+2. **Tạo hàng loạt bằng script chuẩn (`Render Auto-Provision`):**
+   - Dùng `.\provision_from_token_file.ps1` (mỗi dòng 1 Render API token trong `render_api_tokens.txt`, tự lọc trùng workspace theo `ownerId`) hoặc `.\provision_render_pool.ps1` (`render_accounts.local.json`).
+   - **Kiểm tra cấu hình trước khi `-Apply`:**
+     - Sửa `REALTIME_BULK_UID_MAX_WORKERS` từ `"10"` về **`"6"`** trong `render_service.local.json` / `render_service.example.json` (tránh nghẽn CPU 0.15 vCPU trên node mới).
+     - `render_env_export.local.txt` (25 biến) hiện **chưa gồm** `UID_CHECKER_API_KEY`, `REQUIRE_API_KEY`, `WATCHDOG_ENABLED`: phải bổ sung `REQUIRE_API_KEY="1"`, `UID_CHECKER_API_KEY` (khớp Worker `RENDER_API_KEY`) và `WATCHDOG_ENABLED="0"` vào `envOverrides` hoặc file env trước khi chạy `-Apply`.
+   - Chạy kiểm tra token & kế hoạch dry-run trước: `.\provision_from_token_file.ps1 -ValidateOnly`, rồi `.\provision_from_token_file.ps1` (mặc định DRY-RUN, có ghi báo cáo JSON vào `reports/`), chỉ khi đúng mới thêm `-Apply`.
+3. **Tự đăng ký D1 & Keep-alive 100 Node trên Cloudflare Worker:**
+   - **Tự đăng ký (`POST /admin/render/register`):** Worker chấp nhận mọi node có `RENDER_REGISTRATION_SECRET`, upsert `render_services` (`enabled=1`), bỏ qua ghi D1 trùng lặp trong `CLOUDFLARE_RENDER_REGISTRY_HEARTBEAT_SEC = 900s` (15 phút), cache pool `30s` trong bộ nhớ Worker. Node khởi động lại retry `5s / 15s / 45s` (`render_registration.py`). Lưu ý: mỗi lần `git push main`, cả `N` node sẽ auto-deploy gần như đồng thời (`~100` D1 write — an toàn trong hạn mức 100k writes/ngày miễn phí).
+   - **Tính toán Keep-alive 100 Node (`render_keepalive.ts` + `wrangler.toml`):** Công thức `perRun = min(pool.length, cap, ceil(pool.length / cycle))` với `INTERVAL_MIN = "10"`, `MAX_PER_RUN = "12"` (`cap` tối đa cho phép trong code: `15`, `cycle` tối đa `14`).
+     - Ở **100 node**: `perRun = min(100, 12, ceil(100/10)) = 10` ping `/health` mỗi phút -> phủ đủ `100` node mỗi **10 phút** (an toàn dưới ngưỡng ngủ 15 phút của Render Free), tốn **10/50** subrequest mỗi lần cron chạy.
+     - Trần thiết kế mặc định: `12 * 10 = 120` node (trần cứng code `15 * 14 = 210` node).
+     - **Ngân sách subrequest Free (50 fetch/invocation):** `runScheduled()` chạy chung `handleRenderKeepAlive` (10 fetch) với UID cron, Tick, Post, Viplike, Broadcast. Giữ `CLOUDFLARE_UID_CRON_GROUP_COUNT = "6"` (giới hạn 6 kết nối đồng thời của Worker Free) để dù pool 100 node vẫn chia lượt quay vòng mà không vượt trần kết nối/subrequest.
 
 ---
 

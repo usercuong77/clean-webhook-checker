@@ -337,13 +337,26 @@ def check_tick_input(req: CheckRequest) -> dict[str, Any]:
     tick = resolve_profile_tick_from_input(raw_input, force_cookie=bool(req.forceCookie))
     name = tick.name
     verified_label = tick.verified_label or _verified_account_label(name)
-    status: Status = _profile_tick_status(name, verified_label, tick.reason, tick.http_code)
+    verified_negative = bool(not verified_label and getattr(tick, "verified_negative", False))
+    status: Status = _profile_tick_status(
+        name,
+        verified_label,
+        tick.reason,
+        tick.http_code,
+        verified_negative=verified_negative,
+    )
     status = _profile_tick_status_with_uid(raw_input, tick, status)
+    verification_state, verification_known, profile_state = _checktick_v1_verification_fields(
+        tick,
+        status,
+        verified_label,
+        verified_negative,
+    )
     elapsed_ms = int((perf_counter() - started) * 1000)
     return {
         "ok": True,
         "status": status,
-        "confidence": "strong" if status == "LIVE" else "weak",
+        "confidence": "strong" if status == "LIVE" and verification_known else "weak",
         "uid": tick.uid,
         "username": tick.username,
         "name": name,
@@ -351,6 +364,9 @@ def check_tick_input(req: CheckRequest) -> dict[str, Any]:
         "verified": bool(verified_label),
         "isVerified": bool(verified_label),
         "verifiedLabel": verified_label,
+        "verificationState": verification_state,
+        "verificationKnown": verification_known,
+        "profileState": profile_state,
         "canonicalUrl": tick.canonical_url,
         "source": tick.source,
         "reason": tick.reason,
@@ -394,8 +410,15 @@ def check_tick_v2_input(req: CheckRequest) -> dict[str, Any]:
     }
 
 
-def _profile_tick_status(name: str, verified_label: str, reason: str, http_code: int) -> Status:
-    if name or verified_label:
+def _profile_tick_status(
+    name: str,
+    verified_label: str,
+    reason: str,
+    http_code: int,
+    *,
+    verified_negative: bool = False,
+) -> Status:
+    if name or verified_label or verified_negative:
         return "LIVE"
     normalized_reason = str(reason or "").lower()
     if "profile_seen_not_verified" in normalized_reason:
@@ -416,6 +439,9 @@ def _profile_tick_status_with_uid(raw_input: str, tick: Any, current_status: Sta
         return current_status
 
     uid = str(tick.uid or "").strip()
+    name = str(getattr(tick, "name", "") or "").strip()
+    verified_label = str(getattr(tick, "verified_label", "") or "").strip()
+    verified_negative = bool(getattr(tick, "verified_negative", False))
     reason = str(getattr(tick, "reason", "") or "")
     if _profile_tick_plain_miss(reason):
         return "UNKNOWN"
@@ -433,9 +459,42 @@ def _profile_tick_status_with_uid(raw_input: str, tick: Any, current_status: Sta
         reason=reason or "profile_tick_uid_check",
     )
     live_die = check_live_die(resolved, mode="1")
+    # Never upgrade to LIVE when neither profile name nor verification state could be retrieved.
+    if not name and not verified_label and not verified_negative and "profile_seen_not_verified" not in reason.lower():
+        if live_die.status == "DIE":
+            return "DIE"
+        return current_status
     if live_die.status in {"LIVE", "DIE"}:
         return live_die.status  # type: ignore[return-value]
     return current_status
+
+
+def _checktick_v1_verification_fields(
+    tick: Any,
+    status: Status,
+    verified_label: str,
+    verified_negative: bool,
+) -> tuple[str, bool, str]:
+    if verified_label:
+        return "VERIFIED", True, "VISIBLE"
+    reason = str(getattr(tick, "reason", "") or "").lower()
+    if verified_negative or "profile_seen_not_verified" in reason:
+        return "NOT_VERIFIED", True, "VISIBLE"
+    if status == "DIE":
+        return "UNKNOWN", False, "UNAVAILABLE"
+    probe_reasons = " ".join(
+        str(probe.get("reason") or "").lower()
+        for probe in (getattr(tick, "probes", None) or [])
+        if isinstance(probe, dict)
+    )
+    combined = f"{reason} {probe_reasons}"
+    if "checkpoint" in combined:
+        return "UNKNOWN", False, "CHECKPOINT"
+    if "auth_wall" in combined or "login" in combined:
+        return "UNKNOWN", False, "AUTH_WALL"
+    if status == "LIVE":
+        return "UNKNOWN", False, "VISIBLE"
+    return "UNKNOWN", False, "UNKNOWN"
 
 
 def _profile_tick_plain_miss(reason: str) -> bool:
