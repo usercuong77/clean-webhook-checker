@@ -40,8 +40,8 @@ Tất cả **10/10 node Render** cùng nối `autoDeploy: yes` vào repo GitHub 
 | `PROFILE_NAME_LOOKUP_ENABLED` | `"0"` | Tắt probe lấy tên khi `/check` để tiết kiệm request FB |
 | `CLOUDFLARE_RENDER_REGISTER_URL` | `.../admin/render/register` | URL Worker để node tự đăng ký vào D1 khi khởi động (retry 5s/15s/45s) |
 | `RENDER_REGISTRATION_SECRET` | *(bí mật chung Worker)* | Xác thực tự đăng ký + cookie pool + watchdog Worker |
-| `WATCHDOG_ENABLED` | `"0"` *(chỉ `"1"` trên tối đa 2 node)* | Bật luồng giám sát CF cron (`>10p` im -> cảnh báo Telegram) & cookie FB (`live<=1`) |
-| `LEAD_TELEGRAM_BOT_TOKEN` / `LEAD_TELEGRAM_CHAT_ID` | *(đã có trên `auto-*`)* | Kênh gửi tin `/webhook/lead` và cảnh báo watchdog (không nạp token bot chính) |
+| `WATCHDOG_ENABLED` | `"0"` *(chỉ `"1"` trên tối đa 2 node)* | Bật luồng giám sát CF cron (`>10p` im hoặc thiếu `lastRun` >=3 lần) & cookie FB (`live<=1`) |
+| `LEAD_TELEGRAM_BOT_TOKEN` / `LEAD_TELEGRAM_CHAT_ID` | *(tùy chọn dự phòng trên Render)* | Nếu có, watchdog gửi Telegram trực tiếp; **mặc định không cần**, watchdog relay an toàn qua Worker `POST /internal/watchdog-alert` bằng `RENDER_REGISTRATION_SECRET` |
 
 ---
 
@@ -78,5 +78,6 @@ Tất cả **10/10 node Render** cùng nối `autoDeploy: yes` vào repo GitHub 
      - Thêm `REQUIRE_API_KEY` = `"1"`.
      - *(Nên thêm trên `primary`, `a2..a5`):* `CLOUDFLARE_RENDER_REGISTER_URL` & `RENDER_REGISTRATION_SECRET` để tự đăng ký lại D1 khi restart.
      - Sau khi lưu env, nhớ bấm **Manual Deploy -> Deploy latest commit** để service nạp env mới.
-3. **(Tùy chọn miễn phí) Cắm UptimeRobot / Cron-job.org cho 2 node Watchdog:**
+3. **(Tùy chọn miễn phí) Cắm UptimeRobot / Cron-job.org cho 2 node Watchdog & bot cảnh báo dự phòng:**
    - Khi đã bật `WATCHDOG_ENABLED="1"` trên `auto-34bd3414` và `auto-0f2034b4`, tạo 1 monitor HTTP miễn phí (chu kỳ 5 phút) gọi `GET https://clean-webhook-checker-auto-34bd3414.onrender.com/health` để giữ node watchdog thức 24/7 ngay cả nếu Cloudflare cron ngưng quá 15 phút.
+   - **Giới hạn đã biết của relay Worker:** Mặc định watchdog gửi cảnh báo qua `POST /internal/watchdog-alert` của Cloudflare Worker (không phải giữ token Telegram trên Render). Nếu **chính Cloudflare Worker hoặc mạng Cloudflare chết hoàn toàn**, relay sẽ không gửi được Telegram — muốn phòng nốt ca này, chủ hệ thống cần tạo thêm 1 bot cảnh báo phụ qua BotFather và nạp `LEAD_TELEGRAM_BOT_TOKEN` + `LEAD_TELEGRAM_CHAT_ID` riêng lên 2 node watchdog (khi đó watchdog tự động ưu tiên gửi trực tiếp tới Telegram).

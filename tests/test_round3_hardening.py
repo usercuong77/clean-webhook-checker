@@ -147,8 +147,61 @@ class Round3HardeningTests(unittest.TestCase):
 
         self.assertEqual(len(sent_texts), 3)
         self.assertIn("[WATCHDOG]", sent_texts[0])
-        self.assertIn("[COOKIE ALERT]", sent_texts[1])
+        self.assertIn("[WATCHDOG]", sent_texts[1])
         self.assertIn("[WATCHDOG RECOVERED]", sent_texts[2])
+
+    @patch.dict(
+        "os.environ",
+        {
+            "CLOUDFLARE_RENDER_REGISTER_URL": "https://worker.example/admin/render/register",
+            "RENDER_REGISTRATION_SECRET": "sec",
+            "LEAD_TELEGRAM_BOT_TOKEN": "",
+            "LEAD_TELEGRAM_CHAT_ID": "",
+            "WATCHDOG_ALERT_COOLDOWN_SEC": "3600",
+            "WATCHDOG_COOKIE_CHECK_INTERVAL_SEC": "21600",
+            "WATCHDOG_MISSING_LASTRUN_THRESHOLD": "3",
+        },
+    )
+    def test_watchdog_uses_worker_relay_when_no_lead_env_and_alerts_on_missing_lastrun_streak(self):
+        core_config.get_config.cache_clear()
+        missing_resp = Mock(status_code=200)
+        missing_resp.json.return_value = {"ok": True, "uidCronEnabled": True, "uidLastRunAgeSec": None}
+        healthy_resp = Mock(status_code=200)
+        healthy_resp.json.return_value = {"ok": True, "uidCronEnabled": True, "uidLastRunAgeSec": 25}
+        relay_resp = Mock(status_code=202)
+        relay_resp.json.return_value = {"sent": True, "reason": "ok"}
+
+        relay_calls: list[tuple[str, dict, dict]] = []
+
+        def fake_post(url, headers=None, json=None, timeout=10):
+            relay_calls.append((url, headers or {}, json or {}))
+            return relay_resp
+
+        cookie_live = {"ok": True, "total": 2, "usable": 2, "live": 2, "dead": 0}
+        with patch(
+            "app_modules.core.watchdog.requests.get",
+            side_effect=[missing_resp, missing_resp, missing_resp, healthy_resp],
+        ), patch("app_modules.core.watchdog.requests.post", side_effect=fake_post), patch(
+            "app_modules.core.watchdog.get_cookie_status", return_value=cookie_live
+        ):
+            r1 = watchdog.run_watchdog_once(now_monotonic=100.0)
+            r2 = watchdog.run_watchdog_once(now_monotonic=280.0)
+            self.assertFalse(r1["cron"]["alerted"])
+            self.assertFalse(r2["cron"]["alerted"])
+            self.assertEqual(len(relay_calls), 0)
+
+            r3 = watchdog.run_watchdog_once(now_monotonic=460.0)
+            self.assertTrue(r3["cron"]["alerted"])
+
+            r4 = watchdog.run_watchdog_once(now_monotonic=640.0)
+            self.assertTrue(r4["cron"]["recovered"])
+
+        self.assertEqual(len(relay_calls), 2)
+        self.assertEqual(relay_calls[0][0], "https://worker.example/internal/watchdog-alert")
+        self.assertEqual(relay_calls[0][1]["x-render-registration-secret"], "sec")
+        self.assertEqual(relay_calls[0][2]["kind"], "cron_stale")
+        self.assertLessEqual(len(relay_calls[0][2]["text"]), 500)
+        self.assertEqual(relay_calls[1][2]["kind"], "cron_unreachable_recovered")
 
     def test_remote_cookie_cache_reloads_cleanly_under_lock(self):
         resp = Mock(status_code=200)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import os
+import re
 import threading
 import time
 from typing import Any
@@ -18,6 +19,7 @@ _WATCHDOG_STOP_EVENT = threading.Event()
 _WATCHDOG_THREAD: threading.Thread | None = None
 _STATE: dict[str, Any] = {
     "unreachable_streak": 0,
+    "missing_lastrun_streak": 0,
     "cron_alert_active": False,
     "last_cron_alert_at": 0.0,
     "last_cookie_check_at": 0.0,
@@ -33,6 +35,7 @@ def watchdog_enabled() -> bool:
 def reset_watchdog_state() -> None:
     with _WATCHDOG_LOCK:
         _STATE["unreachable_streak"] = 0
+        _STATE["missing_lastrun_streak"] = 0
         _STATE["cron_alert_active"] = False
         _STATE["last_cron_alert_at"] = 0.0
         _STATE["last_cookie_check_at"] = 0.0
@@ -120,6 +123,7 @@ def _check_worker_cron(now: float) -> dict[str, Any]:
 
     if not reachable:
         with _WATCHDOG_LOCK:
+            _STATE["missing_lastrun_streak"] = 0
             _STATE["unreachable_streak"] = int(_STATE["unreachable_streak"]) + 1
             streak = int(_STATE["unreachable_streak"])
             should_alert = streak >= 2 and _cooldown_elapsed(_STATE["last_cron_alert_at"], _cron_cooldown_sec(), now)
@@ -128,7 +132,8 @@ def _check_worker_cron(now: float) -> dict[str, Any]:
                 _STATE["last_cron_alert_at"] = now
         if should_alert:
             sent = _send_admin_telegram(
-                f"[WATCHDOG] Worker khong phan hoi ({streak} lan lien tiep, ly do: {error_reason})."
+                f"Worker khong phan hoi ({streak} lan lien tiep, ly do: {error_reason}).",
+                kind="cron_stale",
             )
             return {"checked": True, "reachable": False, "alerted": sent, "reason": error_reason}
         return {"checked": True, "reachable": False, "alerted": False, "reason": error_reason}
@@ -140,18 +145,41 @@ def _check_worker_cron(now: float) -> dict[str, Any]:
     if cron_enabled is False:
         with _WATCHDOG_LOCK:
             _STATE["unreachable_streak"] = 0
+            _STATE["missing_lastrun_streak"] = 0
         return {"checked": True, "reachable": True, "cronEnabled": False, "alerted": False}
 
-    if age_sec is not None and age_sec > threshold:
+    if age_sec is None:
         with _WATCHDOG_LOCK:
             _STATE["unreachable_streak"] = 0
+            _STATE["missing_lastrun_streak"] = int(_STATE["missing_lastrun_streak"]) + 1
+            missing_streak = int(_STATE["missing_lastrun_streak"])
+            should_alert = (
+                missing_streak >= _missing_lastrun_threshold()
+                and _cooldown_elapsed(_STATE["last_cron_alert_at"], _cron_cooldown_sec(), now)
+            )
+            if should_alert:
+                _STATE["cron_alert_active"] = True
+                _STATE["last_cron_alert_at"] = now
+        if should_alert:
+            sent = _send_admin_telegram(
+                f"Worker thieu du lieu uidLastRun ({missing_streak} lan lien tiep).",
+                kind="cron_stale",
+            )
+            return {"checked": True, "reachable": True, "missingLastRunStreak": missing_streak, "alerted": sent}
+        return {"checked": True, "reachable": True, "missingLastRunStreak": missing_streak, "alerted": False}
+
+    if age_sec > threshold:
+        with _WATCHDOG_LOCK:
+            _STATE["unreachable_streak"] = 0
+            _STATE["missing_lastrun_streak"] = 0
             should_alert = _cooldown_elapsed(_STATE["last_cron_alert_at"], _cron_cooldown_sec(), now)
             if should_alert:
                 _STATE["cron_alert_active"] = True
                 _STATE["last_cron_alert_at"] = now
         if should_alert:
             sent = _send_admin_telegram(
-                f"[WATCHDOG] Cloudflare UID cron im lang {int(age_sec)}s (> {int(threshold)}s)."
+                f"Cloudflare UID cron im lang {int(age_sec)}s (> {int(threshold)}s).",
+                kind="cron_stale",
             )
             return {"checked": True, "reachable": True, "staleSec": age_sec, "alerted": sent}
         return {"checked": True, "reachable": True, "staleSec": age_sec, "alerted": False}
@@ -159,14 +187,16 @@ def _check_worker_cron(now: float) -> dict[str, Any]:
     # Recovered if previously alerting and cron ran recently (< 180s).
     with _WATCHDOG_LOCK:
         _STATE["unreachable_streak"] = 0
+        _STATE["missing_lastrun_streak"] = 0
         was_alerting = bool(_STATE["cron_alert_active"])
-        recovered = was_alerting and (age_sec is None or age_sec <= _recover_threshold_sec())
+        recovered = was_alerting and age_sec <= _recover_threshold_sec()
         if recovered:
             _STATE["cron_alert_active"] = False
             _STATE["last_cron_alert_at"] = 0.0
     if recovered:
         sent = _send_admin_telegram(
-            f"[WATCHDOG RECOVERED] Cloudflare Worker & UID cron da hoat dong lai (age={int(age_sec or 0)}s)."
+            f"RECOVERED: Cloudflare Worker & UID cron da hoat dong lai (age={int(age_sec)}s).",
+            kind="cron_unreachable_recovered",
         )
         return {"checked": True, "reachable": True, "recovered": sent, "ageSec": age_sec}
     return {"checked": True, "reachable": True, "alerted": False, "ageSec": age_sec}
@@ -193,26 +223,55 @@ def _check_cookie_health(now: float) -> dict[str, Any]:
                 _STATE["last_cookie_alert_at"] = now
         if should_alert:
             sent = _send_admin_telegram(
-                f"[COOKIE ALERT] Cookie Facebook sap het/da chet: live={live}/{total} (usable={usable}). "
-                "UID LIVE/DIE van chay binh thuong; can /addcookie som cho checktick/checkpost."
+                f"Cookie Facebook sap het/da chet: live={live}/{total} (usable={usable}). "
+                "UID LIVE/DIE van chay binh thuong; can /addcookie som cho checktick/checkpost.",
+                kind="cookie_low",
             )
             return {"checked": True, "total": total, "live": live, "alerted": sent}
     return {"checked": True, "total": total, "live": live, "alerted": False}
 
 
-def _send_admin_telegram(text: str) -> bool:
+def _send_admin_telegram(text: str, *, kind: str = "other") -> bool:
     config = get_config()
     token = config.lead_telegram_bot_token or os.getenv("LEAD_TELEGRAM_BOT_TOKEN", "").strip()
     chat_id = config.lead_telegram_chat_id or os.getenv("LEAD_TELEGRAM_CHAT_ID", "").strip()
-    if not token or not chat_id:
+    clean_text = re.sub(r"[\x00-\x1f\x7f]+", " ", str(text or "")).strip()[:500]
+    if token and chat_id:
+        prefix = "[WATCHDOG RECOVERED]" if kind == "cron_unreachable_recovered" else "[WATCHDOG]"
+        direct_text = clean_text if clean_text.startswith("[") else f"{prefix} {clean_text}"
+        try:
+            resp = requests.post(
+                f"https://api.telegram.org/bot{token}/sendMessage",
+                json={"chat_id": chat_id, "text": direct_text},
+                timeout=10,
+            )
+            return 200 <= resp.status_code < 300 and bool((resp.json() or {}).get("ok"))
+        except (requests.RequestException, ValueError):
+            return False
+
+    alert_url = _worker_watchdog_alert_url()
+    secret = _registration_secret()
+    if not alert_url or not secret:
         return False
+    safe_kind = kind if kind in {"cron_stale", "cron_unreachable_recovered", "cookie_low", "other"} else "other"
     try:
         resp = requests.post(
-            f"https://api.telegram.org/bot{token}/sendMessage",
-            json={"chat_id": chat_id, "text": text},
-            timeout=10,
+            alert_url,
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "x-render-registration-secret": secret,
+                "user-agent": "clean-webhook-checker/watchdog-1.0",
+            },
+            json={"kind": safe_kind, "text": clean_text},
+            timeout=(3, _request_timeout()),
         )
-        return 200 <= resp.status_code < 300 and bool((resp.json() or {}).get("ok"))
+        if not 200 <= resp.status_code < 300:
+            return False
+        data = resp.json()
+        if isinstance(data, dict) and "sent" in data:
+            return bool(data.get("sent"))
+        return True
     except (requests.RequestException, ValueError):
         return False
 
@@ -221,13 +280,32 @@ def _worker_watchdog_url() -> str:
     explicit = os.getenv("WATCHDOG_STATUS_URL", "").strip()
     if explicit:
         return explicit
+    return _worker_origin_url(os.getenv("WATCHDOG_STATUS_PATH", "/internal/watchdog-status"))
+
+
+def _worker_watchdog_alert_url() -> str:
+    explicit = os.getenv("WATCHDOG_ALERT_URL", "").strip()
+    if explicit:
+        return explicit
+    status_explicit = os.getenv("WATCHDOG_STATUS_URL", "").strip()
+    if status_explicit:
+        parsed = urlparse(status_explicit)
+        if parsed.scheme in {"http", "https"} and parsed.netloc:
+            path = os.getenv("WATCHDOG_ALERT_PATH", "/internal/watchdog-alert").strip() or "/internal/watchdog-alert"
+            if not path.startswith("/"):
+                path = "/" + path
+            return f"{parsed.scheme}://{parsed.netloc}{path}"
+    return _worker_origin_url(os.getenv("WATCHDOG_ALERT_PATH", "/internal/watchdog-alert"))
+
+
+def _worker_origin_url(default_path: str) -> str:
     register_url = _first_env("CLOUDFLARE_RENDER_REGISTER_URL", "RENDER_REGISTRATION_URL")
     if not register_url:
         return ""
     parsed = urlparse(register_url)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         return ""
-    path = os.getenv("WATCHDOG_STATUS_PATH", "/internal/watchdog-status").strip() or "/internal/watchdog-status"
+    path = (default_path or "/").strip() or "/"
     if not path.startswith("/"):
         path = "/" + path
     return f"{parsed.scheme}://{parsed.netloc}{path}"
@@ -271,6 +349,13 @@ def _stale_threshold_sec() -> float:
 
 def _recover_threshold_sec() -> float:
     return _bounded_float("WATCHDOG_CRON_RECOVER_SEC", 180.0, 30.0, 600.0)
+
+
+def _missing_lastrun_threshold() -> int:
+    try:
+        return max(1, min(int(os.getenv("WATCHDOG_MISSING_LASTRUN_THRESHOLD", "3")), 20))
+    except ValueError:
+        return 3
 
 
 def _cron_cooldown_sec() -> float:
