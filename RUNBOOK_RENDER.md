@@ -74,11 +74,43 @@ Tất cả **10/10 node Render** cùng nối `autoDeploy: yes` vào repo GitHub 
 
 ---
 
-## 5. Việc chủ hệ thống cần làm (khi rảnh)
+## 5. Cách đổi Cookie Facebook (khi báo `cookie_low` hoặc `live=0`)
 
-1. **Nạp lại Cookie Facebook (hiện `5/5` đã chết):**
-   - Lưu ý: kiểm tra UID `LIVE`/`DIE` cơ bản (`/check`, `/realtime/check-bulk`) vẫn chạy **100% không cần cookie**. Tuy nhiên `/checktick` (hồ sơ khóa) và `/checkpost` (bị chặn login) cần cookie sống.
-   - Dùng lệnh Telegram admin `/addcookie` để nạp 2–5 cookie mới, sau đó chạy `/cookies` kiểm tra `live > 0`.
+1. **Kiểm tra:** Gửi `/cookies` trên bot Telegram (hoặc gọi `GET /cookies/status` kèm header `x-api-key`) để xem `live/total`. Lưu ý: `/check` và `/realtime/check-bulk` (`LIVE`/`DIE`) **không dùng cookie**; chỉ `/checktick` (hồ sơ khóa) và `/checkpost` cần cookie sống.
+2. **Nạp cookie mới:** Lấy 2–5 cookie Facebook tài khoản phụ đang đăng nhập bình thường (chứa tối thiểu `c_user` và `xs`), gửi vào chat admin bot Telegram bằng lệnh `/addcookie` (Worker lưu vào D1 cookie pool).
+3. **Làm mới cache tức thì (nếu cần):** Nếu pool vừa cập nhật trong D1 mà node chưa hết TTL `UID_CHECKER_REMOTE_COOKIE_TTL_SEC`, gọi `POST /cookies/reload` (kèm `x-api-key`) hoặc đợi tự hết TTL. Sau đó chạy `/cookies` xác nhận `live > 0`.
+
+---
+
+## 6. Bảng lỗi thường gặp -> Cách xử lý
+
+| Dấu hiệu / Lỗi | Nguyên nhân hay gặp | Cách xử lý chuẩn |
+|---|---|---|
+| `[WATCHDOG] Cookie Facebook sap het/da chet: live=0/5` | Cookie FB hết hạn / checkpoint | Làm theo Mục 5 (`/addcookie` -> `/cookies`), tối đa 1 cảnh báo/24h |
+| `[WATCHDOG] Cloudflare UID cron im lang ...` hoặc `missing_lastrun` | Worker cron bị tắt, nghẽn khóa D1, hoặc Worker mất kết nối | Kiểm tra `GET /internal/watchdog-status` và log Cloudflare Worker (`wrangler tail`); kiểm tra bảng D1 `uid_realtime_cron_lock` |
+| `HTTP 429` hoặc `UNKNOWN > 5%` khi check UID hàng loạt | Facebook giới hạn tần suất tạm thời hoặc `MAX_WORKERS` quá cao | Giảm `REALTIME_BULK_UID_MAX_WORKERS` (`6` -> `4`); giữ `REALTIME_429_BACKOFF=1`; kiểm tra `MAX_PER_GROUP` Worker (`<= 250`) |
+| `502 / 503` hoặc timeout trên 1 node Render | Node vừa cold-start hoặc pool `httpx` gặp sự cố | Đợi `10–30s` cho keepalive/boot xong; nếu kéo dài, đặt `REALTIME_HTTP_POOL="0"` trên node đó rồi redeploy |
+| Node báo `render_free_hours_suspended` | Tạo nhầm từ 2 service trở lên trong 1 tài khoản Free (`750h/tháng`) | Xóa ngay service phụ/test; chỉ giữ **đúng 1** Web Service trên mỗi workspace |
+| `/checktick` trả `profileState=AUTH_WALL` / `verificationKnown=false` | Hồ sơ khóa công khai và cookie đang `dead` (`0/5`) | Nạp cookie sống qua `/addcookie`; nếu profile công khai vẫn không có badge, thử nút **Check kỹ** |
+| Watchdog không báo khi Cloudflare sập hoàn toàn | Relay qua `/internal/watchdog-alert` phụ thuộc chính Worker Cloudflare | Tạo 1 bot cảnh báo phụ qua BotFather và nạp `LEAD_TELEGRAM_BOT_TOKEN` + `LEAD_TELEGRAM_CHAT_ID` lên 2 node watchdog |
+
+---
+
+## 7. Lệnh Smoke Check 10 Node (`health` + `version`, không in secret)
+
+Chạy trực tiếp trên PowerShell (Windows):
+
+```powershell
+@("https://clean-webhook-checker-auto-34bd3414.onrender.com","https://clean-webhook-checker-auto-0f2034b4.onrender.com","https://clean-webhook-checker-auto-d6c11502.onrender.com","https://clean-webhook-checker-auto-29c953c4.onrender.com","https://clean-webhook-checker-a6.onrender.com","https://clean-webhook-checker.onrender.com","https://clean-webhook-checker-a2.onrender.com","https://clean-webhook-checker-a3.onrender.com","https://clean-webhook-checker-a4.onrender.com","https://clean-webhook-checker-a5.onrender.com") | ForEach-Object { try { $r = Invoke-RestMethod "$_/health" -TimeoutSec 10; "{0,-56} ok={1} ver={2} code={3}" -f $_,$r.ok,$r.version,$r.codeVersion } catch { "{0,-56} ERR={1}" -f $_,$_.Exception.Message } }
+```
+
+*(Ghi chú: `/health` công khai nên không cần API key; với 4 node `auto-*`, kiểm tra commit deploy chính xác bằng Render API `/v1/services/{id}/deploys?limit=1` sử dụng token trong `render_api_tokens.txt`, không in token ra màn hình).*
+
+---
+
+## 8. Việc chủ hệ thống cần làm (khi rảnh)
+
+1. **Nạp lại Cookie Facebook (hiện `5/5` đã chết):** theo hướng dẫn tại **Mục 5**.
 2. **Cung cấp Render API token (hoặc bật tay trên Dashboard) cho 6 node cũ (`primary`, `a2..a6`):**
    - Vào từng tài khoản Render của 6 node này -> *Account Settings -> API Keys* -> tạo token và thêm vào `render_api_tokens.txt` (hoặc vào thẳng tab *Environment* của từng service trên Dashboard):
      - Thêm `UID_CHECKER_API_KEY` = *(trùng key của `auto-*` / `RENDER_API_KEY` Worker)*.
@@ -87,4 +119,4 @@ Tất cả **10/10 node Render** cùng nối `autoDeploy: yes` vào repo GitHub 
      - Sau khi lưu env, nhớ bấm **Manual Deploy -> Deploy latest commit** để service nạp env mới.
 3. **(Tùy chọn miễn phí) Cắm UptimeRobot / Cron-job.org cho 2 node Watchdog & bot cảnh báo dự phòng:**
    - Khi đã bật `WATCHDOG_ENABLED="1"` trên `auto-34bd3414` và `auto-0f2034b4`, tạo 1 monitor HTTP miễn phí (chu kỳ 5 phút) gọi `GET https://clean-webhook-checker-auto-34bd3414.onrender.com/health` để giữ node watchdog thức 24/7 ngay cả nếu Cloudflare cron ngưng quá 15 phút.
-   - **Giới hạn đã biết của relay Worker:** Mặc định watchdog gửi cảnh báo qua `POST /internal/watchdog-alert` của Cloudflare Worker (không phải giữ token Telegram trên Render). Nếu **chính Cloudflare Worker hoặc mạng Cloudflare chết hoàn toàn**, relay sẽ không gửi được Telegram — muốn phòng nốt ca này, chủ hệ thống cần tạo thêm 1 bot cảnh báo phụ qua BotFather và nạp `LEAD_TELEGRAM_BOT_TOKEN` + `LEAD_TELEGRAM_CHAT_ID` riêng lên 2 node watchdog (khi đó watchdog tự động ưu tiên gửi trực tiếp tới Telegram).
+   - **Giới hạn đã biết của relay Worker:** Mặc định watchdog gửi cảnh báo qua `POST /internal/watchdog-alert` của Cloudflare Worker (không giữ token Telegram trên Render). Nếu **chính Cloudflare Worker hoặc mạng Cloudflare chết hoàn toàn**, relay sẽ không gửi được Telegram — muốn phòng nốt ca này, chủ hệ thống tạo thêm 1 bot cảnh báo phụ qua BotFather và nạp `LEAD_TELEGRAM_BOT_TOKEN` + `LEAD_TELEGRAM_CHAT_ID` lên 2 node watchdog.
