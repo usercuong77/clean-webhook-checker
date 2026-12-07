@@ -55,6 +55,10 @@ async def resolve_uid_with_lite_many(raw_inputs: list[Any]) -> list[LiteUidResol
     if not values:
         return []
 
+    usable_accounts = [account for account in lite.load_cookie_accounts() if getattr(account, "is_usable", False)]
+    if usable_accounts:
+        lite.register_cookie_users(usable_accounts)
+
     async with lite.make_client(False) as client, lite.make_client(True) as mobile_client:
         results = await asyncio.gather(
             *[lite.resolve(client, mobile_client, value) for value in values],
@@ -75,8 +79,37 @@ async def resolve_uid_with_lite_many(raw_inputs: list[Any]) -> list[LiteUidResol
             )
             continue
         payload = item if isinstance(item, dict) else {}
+        if not payload.get("uid") and _had_login_redirect(payload) and len(usable_accounts) > 1:
+            payload = await _retry_login_redirect_with_other_cookies(value, payload, usable_accounts[1:3])
         out.append(_from_lite_payload(value, payload))
     return out
+
+
+def _had_login_redirect(payload: dict[str, Any]) -> bool:
+    tried = payload.get("tried")
+    if not isinstance(tried, list):
+        return False
+    return any("login_redirect" in str(entry or "").lower() for entry in tried)
+
+
+async def _retry_login_redirect_with_other_cookies(
+    value: str,
+    initial_payload: dict[str, Any],
+    fallback_accounts: list[Any],
+) -> dict[str, Any]:
+    last_payload = initial_payload
+    for account in fallback_accounts:
+        try:
+            async with lite.make_client(False, account=account) as client, lite.make_client(True, account=account) as mobile_client:
+                candidate = await lite.resolve(client, mobile_client, value)
+        except Exception:
+            continue
+        if not isinstance(candidate, dict):
+            continue
+        last_payload = candidate
+        if candidate.get("uid") or not _had_login_redirect(candidate):
+            return candidate
+    return last_payload
 
 
 def _from_lite_payload(value: str, payload: dict[str, Any]) -> LiteUidResolution:

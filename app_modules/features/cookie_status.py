@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from time import perf_counter
 from typing import Any
 import re
@@ -15,7 +16,17 @@ COOKIE_STATUS_PROBE_URL = "https://mbasic.facebook.com/notifications.php"
 def get_cookie_status() -> dict[str, Any]:
     started = perf_counter()
     accounts = load_cookie_accounts()
-    rows = [probe_cookie_account(index, account) for index, account in enumerate(accounts, start=1)]
+    if len(accounts) <= 1:
+        rows = [probe_cookie_account(index, account) for index, account in enumerate(accounts, start=1)]
+    else:
+        max_workers = min(5, len(accounts))
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            rows = list(
+                executor.map(
+                    lambda pair: probe_cookie_account(pair[0], pair[1]),
+                    enumerate(accounts, start=1),
+                )
+            )
     live_count = sum(1 for row in rows if row["status"] == "LIVE")
     usable_count = sum(1 for row in rows if row["usable"])
     return {

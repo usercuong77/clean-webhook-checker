@@ -1,6 +1,8 @@
+import time
 import unittest
+from unittest.mock import patch
 
-from app_modules.features.cookie_status import classify_cookie_response
+from app_modules.features.cookie_status import classify_cookie_response, get_cookie_status
 from app_modules.resolvers.facebook_cookies import CookieAccount
 
 
@@ -48,6 +50,41 @@ class CookieStatusStrictTests(unittest.TestCase):
         )
         self.assertEqual(status, "EXPIRED_OR_LOGIN")
         self.assertEqual(reason, "redirected_to_login")
+
+    def test_get_cookie_status_runs_parallel_and_preserves_order(self):
+        accounts = [
+            CookieAccount(
+                c_user=f"10000000000000{i}",
+                source="test",
+                index=i - 1,
+                cookies={"c_user": f"10000000000000{i}", "xs": "test"},
+            )
+            for i in range(1, 6)
+        ]
+
+        def slow_probe(index, account):
+            time.sleep(0.15)
+            return {
+                "index": index,
+                "cUser": account.masked_id,
+                "usable": True,
+                "status": "LIVE",
+                "reason": "ok",
+                "httpCode": 200,
+                "elapsedMs": 150,
+            }
+
+        started = time.perf_counter()
+        with (
+            patch("app_modules.features.cookie_status.load_cookie_accounts", return_value=accounts),
+            patch("app_modules.features.cookie_status.probe_cookie_account", side_effect=slow_probe),
+        ):
+            result = get_cookie_status()
+        elapsed = time.perf_counter() - started
+
+        self.assertEqual(result["total"], 5)
+        self.assertEqual([row["index"] for row in result["accounts"]], [1, 2, 3, 4, 5])
+        self.assertLess(elapsed, 0.55)
 
 
 if __name__ == "__main__":

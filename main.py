@@ -1,3 +1,4 @@
+import hmac
 import html
 import os
 
@@ -89,7 +90,11 @@ def startup_register_render_service() -> None:
 
 def require_api_key(x_api_key: str | None) -> None:
     config = get_config()
-    if config.api_key and x_api_key != config.api_key:
+    if not config.api_key:
+        if config.require_api_key:
+            raise HTTPException(status_code=503, detail="api_key_not_configured")
+        return
+    if not hmac.compare_digest(config.api_key.encode("utf-8"), str(x_api_key or "").encode("utf-8")):
         raise HTTPException(status_code=401, detail="invalid_api_key")
 
 

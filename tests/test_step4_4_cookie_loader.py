@@ -1,16 +1,19 @@
 import json
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
 from app_modules.resolvers.facebook_cookies import (
     CookieAccount,
     DEFAULT_LOCAL_COOKIE_FILE,
+    REMOTE_COOKIE_POOL_SECRET_KEYS,
     cookie_header,
     load_cookie_accounts,
     masked_accounts,
 )
-from app_modules.resolvers import fb_uid_lite_latest
+from app_modules.resolvers import fb_uid_lite_adapter, fb_uid_lite_latest
 
 
 class Step44CookieLoaderTests(unittest.TestCase):
@@ -172,6 +175,95 @@ class Step44CookieLoaderTests(unittest.TestCase):
         self.assertIn("Chrome/140.0.0.0", client.headers.get("User-Agent", ""))
         self.assertFalse(hasattr(fb_uid_lite_latest, "DEFAULT_COOKIE"))
         self.assertFalse(hasattr(fb_uid_lite_latest, "COOKIE"))
+
+    def test_remote_cookie_pool_secret_keys_excludes_service_api_keys(self):
+        self.assertNotIn("SMM_API_KEY", REMOTE_COOKIE_POOL_SECRET_KEYS)
+        self.assertNotIn("VIPLIKE_SMM_API_KEY", REMOTE_COOKIE_POOL_SECRET_KEYS)
+        self.assertNotIn("UID_CHECKER_API_KEY", REMOTE_COOKIE_POOL_SECRET_KEYS)
+        self.assertIn("RENDER_REGISTRATION_SECRET", REMOTE_COOKIE_POOL_SECRET_KEYS)
+
+    def test_lite_adapter_rotates_cookie_on_login_redirect(self):
+        account1 = CookieAccount(
+            c_user="100000000000011",
+            source="test",
+            index=0,
+            cookies={"c_user": "100000000000011", "xs": "xs-1"},
+        )
+        account2 = CookieAccount(
+            c_user="100000000000012",
+            source="test",
+            index=1,
+            cookies={"c_user": "100000000000012", "xs": "xs-2"},
+        )
+
+        class DummyClient:
+            def __init__(self, cookie_tag):
+                self.cookie_tag = cookie_tag
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                return False
+
+        def fake_make_client(mobile=False, account=None):
+            tag = account.c_user if account is not None else account1.c_user
+            return DummyClient(f"{tag}:{'m' if mobile else 'd'}")
+
+        async def fake_resolve(client, _client_mob, _value):
+            if client.cookie_tag.startswith("100000000000011"):
+                return {
+                    "success": False,
+                    "reason": "no_uid",
+                    "tried": ["profile[200]:login_redirect", "about[200]:login_redirect"],
+                }
+            return {
+                "success": True,
+                "uid": "1000999888777",
+                "strategy": "profile",
+                "score": 100,
+            }
+
+        with (
+            patch.object(fb_uid_lite_latest, "load_cookie_accounts", return_value=[account1, account2]),
+            patch.object(fb_uid_lite_latest, "make_client", side_effect=fake_make_client),
+            patch.object(fb_uid_lite_latest, "resolve", side_effect=fake_resolve),
+        ):
+            result = fb_uid_lite_adapter.resolve_uid_with_lite_sync("https://www.facebook.com/example.user")
+
+        self.assertTrue(result.ok)
+        self.assertEqual(result.uid, "1000999888777")
+        self.assertEqual(result.source, "fb_uid_lite:profile")
+
+    def test_lite_multithreaded_sync_cache_and_semaphore(self):
+        class DummyClient:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                return False
+
+        async def fake_resolve(_c, _cm, value):
+            async with fb_uid_lite_latest._semaphore():
+                fb_uid_lite_latest.cache_set(value, {"uid": "1000123", "strategy": "profile", "score": 95})
+                cached = fb_uid_lite_latest.cache_get(value)
+                return cached or {"uid": ""}
+
+        with (
+            patch.object(fb_uid_lite_latest, "load_cookie_accounts", return_value=[]),
+            patch.object(fb_uid_lite_latest, "make_client", return_value=DummyClient()),
+            patch.object(fb_uid_lite_latest, "resolve", side_effect=fake_resolve),
+        ):
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                results = list(
+                    pool.map(
+                        fb_uid_lite_adapter.resolve_uid_with_lite_sync,
+                        [f"https://www.facebook.com/u{i}" for i in range(12)],
+                    )
+                )
+
+        self.assertEqual(len(results), 12)
+        self.assertTrue(all(item.uid == "1000123" for item in results))
 
 
 if __name__ == "__main__":

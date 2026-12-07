@@ -54,8 +54,8 @@ def probe_mode1_graph_public(uid: str) -> ProbeResult:
             details={"url": url},
         )
 
-    # Rate limits, auth walls, upstream errors, and gateway failures are not
-    # evidence that the Facebook account is dead. Let the caller retry.
+    # A throttled or failed upstream is not proof that the Facebook account is
+    # dead. Return UNKNOWN so the caller can retry without changing state.
     if http_code in {401, 403, 408, 425, 429} or 500 <= http_code <= 599:
         return ProbeResult(
             status="UNKNOWN",
@@ -70,6 +70,7 @@ def probe_mode1_graph_public(uid: str) -> ProbeResult:
     error = payload.get("error") if isinstance(payload, dict) else None
     if isinstance(error, dict):
         message = str(error.get("message") or "").lower()
+        code = _to_int(error.get("code"))
         if "unsupported get request" in message or "cannot be loaded due to missing permissions" in message:
             return ProbeResult(
                 status="DIE",
@@ -78,6 +79,15 @@ def probe_mode1_graph_public(uid: str) -> ProbeResult:
                 reason="graph_error_unsupported",
                 http_code=http_code,
                 details={"message": message},
+            )
+        if _is_transient_graph_error(code, message):
+            return ProbeResult(
+                status="UNKNOWN",
+                confidence="weak",
+                source="mode1_graph_public",
+                reason=f"graph_transient_error:{code or 'message'}",
+                http_code=http_code,
+                details={"code": error.get("code"), "message": message},
             )
         return ProbeResult(
             status="DIE",
@@ -88,7 +98,21 @@ def probe_mode1_graph_public(uid: str) -> ProbeResult:
             details={"message": message},
         )
 
-    data = payload.get("data", {}) if isinstance(payload, dict) else {}
+    raw_data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(raw_data, dict) or not raw_data:
+        return ProbeResult(
+            status="UNKNOWN",
+            confidence="weak",
+            source="mode1_graph_public",
+            reason="graph_invalid_or_empty_data",
+            http_code=http_code,
+            details={
+                "hasData": isinstance(raw_data, dict),
+                "payloadKeys": sorted(payload.keys()) if isinstance(payload, dict) else [],
+            },
+        )
+
+    data = raw_data
     image_url = str(data.get("url") or "")
     is_silhouette = data.get("is_silhouette")
     has_dimensions = _positive_number(data.get("height")) and _positive_number(data.get("width"))
@@ -136,3 +160,19 @@ def _positive_number(value: Any) -> bool:
         return float(value or 0) > 0
     except (TypeError, ValueError):
         return False
+
+
+def _to_int(value: Any) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _is_transient_graph_error(code: int, message: str) -> bool:
+    if code in {1, 2, 4, 17, 341}:
+        return True
+    return any(
+        marker in message
+        for marker in ("temporarily", "limit", "rate limit", "too many", "please reduce", "unknown error", "try again")
+    )

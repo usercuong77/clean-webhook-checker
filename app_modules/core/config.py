@@ -19,6 +19,7 @@ class ServiceConfig:
     smm_api_timeout_seconds: float
     viplike_order_enabled: bool
     facebook_graph_picture_token: str
+    require_api_key: bool = False
 
 
 def _first_env(keys: tuple[str, ...]) -> str:
@@ -67,4 +68,5 @@ def get_config() -> ServiceConfig:
                 "GRAPH_PICTURE_TOKEN",
             )
         ),
+        require_api_key=_env_flag("REQUIRE_API_KEY", False),
     )

@@ -27,7 +27,9 @@ import json
 import os
 import re
 import sys
+import threading
 import time
+import weakref
 from collections import OrderedDict
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional, Tuple
@@ -48,6 +50,12 @@ except ImportError:
 
 # ───── CONFIG (env-driven) ─────────────────────────────────────────────────
 _ACTIVE_COOKIE_USERS: set[str] = set()
+_COOKIE_USERS_LOCK = threading.Lock()
+_CACHE_LOCK = threading.Lock()
+_SEM_LOCK = threading.Lock()
+_LOOP_SEMAPHORES: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = (
+    weakref.WeakKeyDictionary()
+)
 
 # Tunables — chỉnh cho phù hợp với free tier RAM thấp
 CONCURRENCY     = int(os.environ.get("CONCURRENCY",     50))   # số luồng đồng thời
@@ -116,40 +124,57 @@ def find_uid(text: str) -> Optional[Tuple[str, str, int]]:
 
 
 def _invalid_uid_values() -> set[str]:
-    return INVALID_BASE | {uid for uid in _ACTIVE_COOKIE_USERS if uid}
+    with _COOKIE_USERS_LOCK:
+        cookie_users = {uid for uid in _ACTIVE_COOKIE_USERS if uid}
+    return INVALID_BASE | cookie_users
 
 
-def _load_bot_cookie_header() -> tuple[str, str]:
-    accounts = [account for account in load_cookie_accounts() if account.is_usable]
-    if not accounts:
+def register_cookie_users(accounts: List[Any]) -> None:
+    users = [str(getattr(account, "c_user", "") or "").strip() for account in accounts]
+    clean_users = [uid for uid in users if uid]
+    if not clean_users:
+        return
+    with _COOKIE_USERS_LOCK:
+        _ACTIVE_COOKIE_USERS.update(clean_users)
+
+
+def _load_bot_cookie_header(account: Any = None) -> tuple[str, str]:
+    if account is None:
+        accounts = [item for item in load_cookie_accounts() if item.is_usable]
+        if not accounts:
+            return "", ""
+        register_cookie_users(accounts)
+        account = accounts[0]
+    elif not getattr(account, "is_usable", False):
         return "", ""
-    account = accounts[0]
-    if account.c_user:
-        _ACTIVE_COOKIE_USERS.add(account.c_user)
+    else:
+        register_cookie_users([account])
     return cookie_header(account), account.browser_user_agent
 
 
-# ───── LRU CACHE (OrderedDict, không cần lock cho asyncio single-thread) ───
+# ───── LRU CACHE (OrderedDict, thread-safe) ───────────────────────────────
 _cache: "OrderedDict[str, Tuple[float, Dict[str, Any]]]" = OrderedDict()
 
 
 def cache_get(k: str) -> Optional[Dict[str, Any]]:
-    v = _cache.get(k)
-    if not v:
-        return None
-    ts, data = v
-    if time.time() - ts > CACHE_TTL:
-        _cache.pop(k, None)
-        return None
-    _cache.move_to_end(k)
-    return data
+    with _CACHE_LOCK:
+        v = _cache.get(k)
+        if not v:
+            return None
+        ts, data = v
+        if time.time() - ts > CACHE_TTL:
+            _cache.pop(k, None)
+            return None
+        _cache.move_to_end(k)
+        return dict(data)
 
 
 def cache_set(k: str, data: Dict[str, Any]) -> None:
-    _cache[k] = (time.time(), data)
-    _cache.move_to_end(k)
-    while len(_cache) > CACHE_MAX:
-        _cache.popitem(last=False)
+    with _CACHE_LOCK:
+        _cache[k] = (time.time(), dict(data))
+        _cache.move_to_end(k)
+        while len(_cache) > CACHE_MAX:
+            _cache.popitem(last=False)
 
 
 # ───── NORMALIZE ───────────────────────────────────────────────────────────
@@ -284,14 +309,14 @@ async def stream_for_uid(
 
 
 # ───── RESOLVE — pipeline siêu gọn ─────────────────────────────────────────
-_sem: Optional[asyncio.Semaphore] = None
-
-
 def _semaphore() -> asyncio.Semaphore:
-    global _sem
-    if _sem is None:
-        _sem = asyncio.Semaphore(CONCURRENCY)
-    return _sem
+    loop = asyncio.get_running_loop()
+    with _SEM_LOCK:
+        sem = _LOOP_SEMAPHORES.get(loop)
+        if sem is None:
+            sem = asyncio.Semaphore(CONCURRENCY)
+            _LOOP_SEMAPHORES[loop] = sem
+        return sem
 
 
 async def _try_url(client: httpx.AsyncClient, url: str,
@@ -410,8 +435,8 @@ async def resolve(client: httpx.AsyncClient, client_mob: httpx.AsyncClient,
 
 
 # ───── HTTP CLIENT — pool nhỏ, không http2 (tiết kiệm RAM) ─────────────────
-def make_client(mobile: bool = False) -> httpx.AsyncClient:
-    bot_cookie, browser_user_agent = _load_bot_cookie_header()
+def make_client(mobile: bool = False, account: Any = None) -> httpx.AsyncClient:
+    bot_cookie, browser_user_agent = _load_bot_cookie_header(account=account)
     headers = {
         "User-Agent":      UA_MOB if mobile else (browser_user_agent or UA),
         "Accept":          "text/html,application/xhtml+xml,*/*;q=0.8",
@@ -508,8 +533,9 @@ if HAS_FASTAPI:
 
     @app.delete("/cache")
     def cache_clear():
-        n = len(_cache)
-        _cache.clear()
+        with _CACHE_LOCK:
+            n = len(_cache)
+            _cache.clear()
         return {"cleared": n}
 
 
